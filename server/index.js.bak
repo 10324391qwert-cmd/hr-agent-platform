@@ -1,0 +1,2554 @@
+/**
+ * HR Agent Platform - 本地数据库后端服务
+ * 技术栈：Express + sql.js（纯 JS SQLite，无需编译）
+ * 数据持久化：./hr_agent.db（SQLite 文件）
+ */
+
+const express = require('express');
+const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
+const pdfParse = require('pdf-parse');
+const mammoth = require('mammoth');
+const XLSX = require('xlsx');
+
+const { parseResumeWithAI, testConnection: testAIConnection, generateJDWithAI, scoreResumeWithAI, parseResumeWithVision } = require('./aiParser');
+
+const app = express();
+const PORT = 3001;
+const DB_PATH = path.join(__dirname, 'hr_agent.db');
+
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+
+// multer 配置：文件上传到内存
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+
+// ============================================================
+// 前端静态文件托管
+// ============================================================
+
+const DIST_PATH = path.join(__dirname, '..', 'dist');
+
+if (fs.existsSync(DIST_PATH)) {
+  app.use(express.static(DIST_PATH));
+  console.log(`[静态文件] 已挂载前端: ${DIST_PATH}`);
+} else {
+  console.warn(`[静态文件] 未找到 dist 目录，跳过前端托管`);
+  console.warn('  运行 "node node_modules/vite/bin/vite.js build" 构建前端');
+}
+
+// ============================================================
+// 数据库初始化
+// ============================================================
+
+let db;
+
+async function initDB() {
+  const initSqlJs = require('sql.js');
+  const SQL = await initSqlJs();
+
+  if (fs.existsSync(DB_PATH)) {
+    const fileBuffer = fs.readFileSync(DB_PATH);
+    db = new SQL.Database(fileBuffer);
+    console.log(`[DB] 已加载已有数据库: ${DB_PATH}`);
+  } else {
+    db = new SQL.Database();
+    console.log(`[DB] 创建新数据库: ${DB_PATH}`);
+  }
+
+  createTables();
+  persistDB(); // 首次保存
+}
+
+/** 持久化写入磁盘 */
+function persistDB() {
+  const data = db.export();
+  fs.writeFileSync(DB_PATH, Buffer.from(data));
+}
+
+/** 在每次写操作后自动持久化 */
+function runWrite(sql, params = []) {
+  db.run(sql, params);
+  persistDB();
+}
+
+// ============================================================
+// 建表 DDL
+// ============================================================
+
+function createTables() {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS resumes (
+      library_id    TEXT PRIMARY KEY,
+      id            TEXT NOT NULL,
+      name          TEXT NOT NULL,
+      email         TEXT,
+      phone         TEXT,
+      gender        TEXT,
+      age           INTEGER,
+      location      TEXT,
+      source        TEXT,
+      source_id     TEXT,
+      status        TEXT DEFAULT 'new',
+      import_method TEXT,
+      import_batch_id TEXT,
+      original_source TEXT,
+      data_quality  INTEGER DEFAULT 0,
+      is_duplicate  INTEGER DEFAULT 0,
+      duplicate_of  TEXT,
+      tags          TEXT DEFAULT '[]',
+      notes         TEXT,
+      archived_at   TEXT,
+      archived_by   TEXT,
+      self_evaluation TEXT,
+      raw_content   TEXT,
+      expected_location TEXT,
+      expected_salary_min INTEGER,
+      expected_salary_max INTEGER,
+      created_at    TEXT NOT NULL,
+      updated_at    TEXT NOT NULL
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS resume_education (
+      id          TEXT PRIMARY KEY,
+      resume_id   TEXT NOT NULL,
+      school      TEXT,
+      major       TEXT,
+      degree      TEXT,
+      start_date  TEXT,
+      end_date    TEXT,
+      is_full_time INTEGER DEFAULT 1,
+      FOREIGN KEY (resume_id) REFERENCES resumes(library_id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS resume_work_experience (
+      id          TEXT PRIMARY KEY,
+      resume_id   TEXT NOT NULL,
+      company     TEXT,
+      position    TEXT,
+      department  TEXT,
+      start_date  TEXT,
+      end_date    TEXT,
+      is_current  INTEGER DEFAULT 0,
+      description TEXT,
+      achievements TEXT DEFAULT '[]',
+      FOREIGN KEY (resume_id) REFERENCES resumes(library_id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS resume_skills (
+      id        TEXT PRIMARY KEY,
+      resume_id TEXT NOT NULL,
+      name      TEXT,
+      level     TEXT,
+      years     INTEGER,
+      FOREIGN KEY (resume_id) REFERENCES resumes(library_id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS resume_projects (
+      id          TEXT PRIMARY KEY,
+      resume_id   TEXT NOT NULL,
+      name        TEXT,
+      role        TEXT,
+      start_date  TEXT,
+      end_date    TEXT,
+      description TEXT,
+      technologies TEXT DEFAULT '[]',
+      url         TEXT,
+      FOREIGN KEY (resume_id) REFERENCES resumes(library_id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS import_batches (
+      id            TEXT PRIMARY KEY,
+      method        TEXT,
+      source        TEXT,
+      total_count   INTEGER DEFAULT 0,
+      success_count INTEGER DEFAULT 0,
+      fail_count    INTEGER DEFAULT 0,
+      started_at    TEXT,
+      completed_at  TEXT,
+      status        TEXT DEFAULT 'running'
+    )
+  `);
+
+  // ---- AI 解析配置 ----
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ai_config (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+  `);
+
+  // ---- 系统设置：角色 & 用户 ----
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS roles (
+      id          TEXT PRIMARY KEY,
+      name        TEXT NOT NULL UNIQUE,
+      label       TEXT,
+      description TEXT,
+      permissions TEXT DEFAULT '[]',
+      is_system   INTEGER DEFAULT 0,
+      created_at  TEXT,
+      updated_at  TEXT
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS users (
+      id          TEXT PRIMARY KEY,
+      username    TEXT NOT NULL UNIQUE,
+      name        TEXT,
+      email       TEXT,
+      phone       TEXT,
+      role_id     TEXT,
+      department  TEXT,
+      status      TEXT DEFAULT 'active',
+      avatar      TEXT,
+      last_login  TEXT,
+      created_at  TEXT,
+      updated_at  TEXT,
+      FOREIGN KEY (role_id) REFERENCES roles(id)
+    )
+  `);
+
+  // ---- JD 生成模块 ----
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS job_descriptions (
+      id              TEXT PRIMARY KEY,
+      title           TEXT NOT NULL,
+      department      TEXT,
+      level           TEXT,
+      location        TEXT,
+      salary_min      INTEGER,
+      salary_max      INTEGER,
+      description     TEXT,
+      responsibilities TEXT DEFAULT '[]',
+      requirements    TEXT DEFAULT '[]',
+      skills          TEXT DEFAULT '[]',
+      benefits        TEXT DEFAULT '[]',
+      source          TEXT DEFAULT 'rule',
+      created_at      TEXT NOT NULL,
+      updated_at      TEXT NOT NULL
+    )
+  `);
+
+  // 插入默认角色（如不存在）
+  const defaultRoles = [
+    { id: 'role_admin', name: 'admin', label: '系统管理员', description: '拥有所有权限', permissions: '["all"]', is_system: 1 },
+    { id: 'role_hr_manager', name: 'hr_manager', label: 'HR经理', description: '管理简历、JD和团队', permissions: '["resume:read","resume:write","jd:read","jd:write","score:read","score:write"]', is_system: 1 },
+    { id: 'role_hr', name: 'hr', label: 'HR专员', description: '日常简历处理和JD管理', permissions: '["resume:read","resume:write","jd:read","score:read"]', is_system: 1 },
+    { id: 'role_viewer', name: 'viewer', label: '只读用户', description: '仅查看数据', permissions: '["resume:read","jd:read","score:read"]', is_system: 1 },
+  ];
+
+  for (const r of defaultRoles) {
+    const exists = db.exec("SELECT 1 FROM roles WHERE id = ?", [r.id]);
+    if (!exists[0] || exists[0].values.length === 0) {
+      const now = new Date().toISOString();
+      runWrite(
+        "INSERT INTO roles (id, name, label, description, permissions, is_system, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [r.id, r.name, r.label, r.description, r.permissions, r.is_system, now, now]
+      );
+    }
+  }
+
+  // 插入默认管理员（如不存在）
+  const adminExists = db.exec("SELECT 1 FROM users WHERE username = 'admin'");
+  if (!adminExists[0] || adminExists[0].values.length === 0) {
+    const now = new Date().toISOString();
+    runWrite(
+      "INSERT INTO users (id, username, name, email, role_id, department, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ['user_admin', 'admin', '系统管理员', 'admin@hr-agent.com', 'role_admin', '技术部', 'active', now, now]
+    );
+  }
+
+  persistDB();
+  console.log('[DB] 数据表初始化完成');
+}
+
+// ============================================================
+// 工具函数
+// ============================================================
+
+/** 将数据库行对象转换为前端期望的简历格式 */
+function rowToResume(row) {
+  if (!row) return null;
+
+  const libraryId = row.library_id;
+
+  // 查询关联数据
+  const educationRows = db.exec(
+    'SELECT * FROM resume_education WHERE resume_id = ?', [libraryId]
+  );
+  const workRows = db.exec(
+    'SELECT * FROM resume_work_experience WHERE resume_id = ?', [libraryId]
+  );
+  const skillRows = db.exec(
+    'SELECT * FROM resume_skills WHERE resume_id = ?', [libraryId]
+  );
+  const projectRows = db.exec(
+    'SELECT * FROM resume_projects WHERE resume_id = ?', [libraryId]
+  );
+
+  const mapRows = (result) => {
+    if (!result.length) return [];
+    const cols = result[0].columns;
+    return result[0].values.map(vals => {
+      const obj = {};
+      cols.forEach((c, i) => { obj[c] = vals[i]; });
+      return obj;
+    });
+  };
+
+  return {
+    libraryId: row.library_id,
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    phone: row.phone,
+    gender: row.gender,
+    age: row.age,
+    location: row.location,
+    source: row.source,
+    sourceId: row.source_id,
+    status: row.status,
+    importMethod: row.import_method,
+    importBatchId: row.import_batch_id,
+    originalSource: row.original_source,
+    dataQuality: row.data_quality,
+    isDuplicate: !!row.is_duplicate,
+    duplicateOf: row.duplicate_of,
+    tags: safeJSON(row.tags, []),
+    notes: row.notes,
+    archivedAt: row.archived_at,
+    archivedBy: row.archived_by,
+    selfEvaluation: row.self_evaluation,
+    rawContent: row.raw_content,
+    expectedLocation: row.expected_location,
+    expectedSalary: row.expected_salary_min != null
+      ? { min: row.expected_salary_min, max: row.expected_salary_max }
+      : undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    education: mapRows(educationRows).map(e => ({
+      id: e.id,
+      school: e.school,
+      major: e.major,
+      degree: e.degree,
+      startDate: e.start_date,
+      endDate: e.end_date,
+      isFullTime: !!e.is_full_time,
+    })),
+    workExperience: mapRows(workRows).map(w => ({
+      id: w.id,
+      company: w.company,
+      position: w.position,
+      department: w.department,
+      startDate: w.start_date,
+      endDate: w.end_date,
+      isCurrent: !!w.is_current,
+      description: w.description,
+      achievements: safeJSON(w.achievements, []),
+    })),
+    skills: mapRows(skillRows).map(s => ({
+      name: s.name,
+      level: s.level,
+      years: s.years,
+    })),
+    projects: mapRows(projectRows).map(p => ({
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      startDate: p.start_date,
+      endDate: p.end_date,
+      description: p.description,
+      technologies: safeJSON(p.technologies, []),
+      url: p.url,
+    })),
+  };
+}
+
+function safeJSON(str, fallback) {
+  try { return JSON.parse(str || '[]'); } catch { return fallback; }
+}
+
+function queryRows(sql, params = []) {
+  const result = db.exec(sql, params);
+  if (!result.length) return [];
+  const cols = result[0].columns;
+  return result[0].values.map(vals => {
+    const obj = {};
+    cols.forEach((c, i) => { obj[c] = vals[i]; });
+    return obj;
+  });
+}
+
+function queryOne(sql, params = []) {
+  const rows = queryRows(sql, params);
+  return rows[0] || null;
+}
+
+/** 检查重复简历 */
+function findDuplicate(name, phone, email, sourceId) {
+  if (sourceId) {
+    const r = queryOne('SELECT * FROM resumes WHERE source_id = ?', [sourceId]);
+    if (r) return r;
+  }
+  if (name && phone) {
+    const r = queryOne('SELECT * FROM resumes WHERE name = ? AND phone = ?', [name, phone]);
+    if (r) return r;
+  }
+  if (name && email) {
+    const r = queryOne('SELECT * FROM resumes WHERE name = ? AND email = ?', [name, email]);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** 插入完整简历及关联数据 */
+function insertResume(record) {
+  const {
+    libraryId, id, name, email, phone, gender, age, location,
+    source, sourceId, status, importMethod, importBatchId, originalSource,
+    dataQuality, isDuplicate, duplicateOf, tags, notes,
+    archivedAt, archivedBy, selfEvaluation, rawContent,
+    expectedLocation, expectedSalary, createdAt, updatedAt,
+    education = [], workExperience = [], skills = [], projects = []
+  } = record;
+
+  runWrite(`
+    INSERT OR REPLACE INTO resumes (
+      library_id, id, name, email, phone, gender, age, location,
+      source, source_id, status, import_method, import_batch_id, original_source,
+      data_quality, is_duplicate, duplicate_of, tags, notes,
+      archived_at, archived_by, self_evaluation, raw_content,
+      expected_location, expected_salary_min, expected_salary_max,
+      created_at, updated_at
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `, [
+    libraryId, id, name, email || null, phone || null, gender || null,
+    age || null, location || null, source, sourceId || null,
+    status || 'new', importMethod, importBatchId || null, originalSource,
+    dataQuality || 0, isDuplicate ? 1 : 0, duplicateOf || null,
+    JSON.stringify(tags || []), notes || null,
+    archivedAt || null, archivedBy || null,
+    selfEvaluation || null, rawContent || null,
+    expectedLocation || null,
+    expectedSalary?.min || null, expectedSalary?.max || null,
+    createdAt, updatedAt
+  ]);
+
+  // 删除旧关联数据再重写（REPLACE INTO 会保留主表行）
+  db.run('DELETE FROM resume_education WHERE resume_id = ?', [libraryId]);
+  db.run('DELETE FROM resume_work_experience WHERE resume_id = ?', [libraryId]);
+  db.run('DELETE FROM resume_skills WHERE resume_id = ?', [libraryId]);
+  db.run('DELETE FROM resume_projects WHERE resume_id = ?', [libraryId]);
+
+  education.forEach((e, i) => {
+    db.run(`INSERT INTO resume_education VALUES (?,?,?,?,?,?,?,?)`, [
+      e.id || `${libraryId}_edu_${i}`, libraryId, e.school || '', e.major || '', e.degree || '',
+      e.startDate || '', e.endDate || '', e.isFullTime ? 1 : 0
+    ]);
+  });
+
+  workExperience.forEach((w, i) => {
+    db.run(`INSERT INTO resume_work_experience VALUES (?,?,?,?,?,?,?,?,?,?)`, [
+      w.id || `${libraryId}_work_${i}`, libraryId, w.company || '', w.position || '', w.department || null,
+      w.startDate || '', w.endDate || '', w.isCurrent ? 1 : 0,
+      w.description || '', JSON.stringify(w.achievements || [])
+    ]);
+  });
+
+  skills.forEach((s, i) => {
+    db.run(`INSERT INTO resume_skills VALUES (?,?,?,?,?)`, [
+      s.id || `${libraryId}_skill_${i}`, libraryId, s.name || '', s.level || '', s.years || null
+    ]);
+  });
+
+  (projects || []).forEach((p, i) => {
+    db.run(`INSERT INTO resume_projects VALUES (?,?,?,?,?,?,?,?,?)`, [
+      p.id || `${libraryId}_proj_${i}`, libraryId, p.name || '', p.role || '',
+      p.startDate || '', p.endDate || '', p.description || '',
+      JSON.stringify(p.technologies || []), p.url || null
+    ]);
+  });
+
+  persistDB();
+}
+
+// ============================================================
+// API 路由
+// ============================================================
+
+// 健康检查
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, dbPath: DB_PATH, time: new Date().toISOString() });
+});
+
+// ---- 简历 CRUD ----
+
+/** GET /api/tags  获取所有已使用的标签列表 */
+app.get('/api/tags', (req, res) => {
+  try {
+    const rows = queryRows('SELECT tags FROM resumes WHERE tags IS NOT NULL AND tags != \'[]\'');
+    const tagSet = new Set();
+    rows.forEach(row => {
+      try {
+        const tags = JSON.parse(row.tags || '[]');
+        tags.forEach(t => t && tagSet.add(t));
+      } catch {}
+    });
+    res.json({ success: true, data: Array.from(tagSet).sort() });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** GET /api/resumes  获取简历列表（支持过滤） */
+app.get('/api/resumes', (req, res) => {
+  try {
+    let sql = 'SELECT * FROM resumes WHERE 1=1';
+    const params = [];
+
+    const { status, source, startDate, endDate, q, tag } = req.query;
+    if (status) { sql += ' AND status = ?'; params.push(status); }
+    if (source) { sql += ' AND original_source = ?'; params.push(source); }
+    if (startDate) { sql += ' AND created_at >= ?'; params.push(startDate); }
+    if (endDate)   { sql += ' AND created_at <= ?'; params.push(endDate); }
+    if (q) {
+      sql += ' AND (name LIKE ? OR email LIKE ? OR phone LIKE ?)';
+      const like = `%${q}%`;
+      params.push(like, like, like);
+    }
+    // 标签过滤：用 JSON 字段的 LIKE 匹配（SQLite 不支持 JSON_CONTAINS，用字符串包含近似）
+    if (tag) {
+      sql += ' AND tags LIKE ?';
+      params.push(`%"${tag}"%`);
+    }
+
+    sql += ' ORDER BY created_at DESC';
+
+    const rows = queryRows(sql, params);
+    const resumes = rows.map(rowToResume);
+    res.json({ success: true, data: resumes, total: resumes.length });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** GET /api/resumes/:id  获取单条简历 */
+app.get('/api/resumes/:id', (req, res) => {
+  try {
+    const row = queryOne('SELECT * FROM resumes WHERE library_id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ success: false, error: '简历不存在' });
+    res.json({ success: true, data: rowToResume(row) });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/resumes  保存简历到库（含去重） */
+app.post('/api/resumes', (req, res) => {
+  try {
+    const resume = req.body;
+    const { name, phone, email, sourceId } = resume;
+
+    // 去重检查
+    const dup = findDuplicate(name, phone, email, sourceId);
+    if (dup) {
+      // 更新已有记录
+      const updated = {
+        ...resume,
+        libraryId: dup.library_id,
+        isDuplicate: true,
+        updatedAt: new Date().toISOString(),
+      };
+      insertResume(updated);
+      return res.json({ success: true, libraryId: dup.library_id, isDuplicate: true });
+    }
+
+    // 新记录
+    const libraryId = resume.libraryId || `LIB${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`;
+    const now = new Date().toISOString();
+    insertResume({ ...resume, libraryId, createdAt: resume.createdAt || now, updatedAt: now });
+    res.json({ success: true, libraryId, isDuplicate: false });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/resumes/batch  批量保存 */
+app.post('/api/resumes/batch', (req, res) => {
+  try {
+    const { resumes = [], importMethod, source } = req.body;
+    const batchId = `BATCH${Date.now()}`;
+    const now = new Date().toISOString();
+
+    runWrite(`INSERT INTO import_batches VALUES (?,?,?,?,?,?,?,?,?)`, [
+      batchId, importMethod, source, resumes.length, 0, 0, now, null, 'running'
+    ]);
+
+    let successCount = 0, failCount = 0;
+
+    for (const resume of resumes) {
+      try {
+        const dup = findDuplicate(resume.name, resume.phone, resume.email, resume.sourceId);
+        const libraryId = dup
+          ? dup.library_id
+          : `LIB${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`;
+
+        insertResume({
+          ...resume,
+          libraryId,
+          importMethod: importMethod || 'api',
+          importBatchId: batchId,
+          originalSource: source || resume.source,
+          isDuplicate: !!dup,
+          createdAt: resume.createdAt || now,
+          updatedAt: now,
+        });
+        successCount++;
+      } catch {
+        failCount++;
+      }
+    }
+
+    const completedAt = new Date().toISOString();
+    runWrite(
+      `UPDATE import_batches SET success_count=?, fail_count=?, completed_at=?, status='completed' WHERE id=?`,
+      [successCount, failCount, completedAt, batchId]
+    );
+
+    res.json({ success: true, batchId, successCount, failCount, total: resumes.length });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ============================================================
+// 文件上传 & 格式化解析
+// ============================================================
+
+/**
+ * 简历文本智能解析 - 提取姓名、电话、邮箱、教育经历、工作经历、技能等
+ */
+function parseResumeFromText(text) {
+  if (!text || !text.trim()) return {};
+  const result = {};
+
+  // 姓名：常见简历格式
+  const nameMatch = text.match(/(?:姓\s*名|名\s*字|Name)\s*[:：]\s*(.+)/i)
+    || text.match(/^([\u4e00-\u9fa5]{2,4})\s*$/m)
+    || text.match(/^([\u4e00-\u9fa5]{2,4})\s*[|｜\t]/m); // 张三|男|25岁
+  if (nameMatch) result.name = nameMatch[1].trim();
+
+  // 电话 - 放宽匹配
+  const phoneMatch = text.match(/(?:电话|手机|联系方式|联系电话|Phone|Tel|Mobile|电话号码)\s*[:：]?\s*(1[3-9]\d{9})/)
+    || text.match(/(1[3-9]\d{9})/);
+  if (phoneMatch) result.phone = phoneMatch[1];
+
+  // 邮箱 - 放宽匹配
+  const emailMatch = text.match(/(?:邮箱|邮件|电子邮件|Email|E-mail|邮箱地址)\s*[:：]?\s*([\w.-]+@[\w.-]+\.\w+)/)
+    || text.match(/([\w.-]+@[\w.-]+\.\w+)/);
+  if (emailMatch) result.email = emailMatch[1];
+
+  // 性别
+  const genderMatch = text.match(/(?:性别|Gender)\s*[:：]\s*(男|女|M|F)/i);
+  if (genderMatch) result.gender = genderMatch[1] === '男' || genderMatch[1].toUpperCase() === 'M' ? '男' : '女';
+
+  // 年龄
+  const ageMatch = text.match(/(?:年龄|Age)\s*[:：]\s*(\d{2})/);
+  if (ageMatch) result.age = parseInt(ageMatch[1]);
+
+  // 所在地
+  const locationMatch = text.match(/(?:所在城市|所在地|现居|城市|City|Location)\s*[:：]\s*(.+)/i);
+  if (locationMatch) result.location = locationMatch[1].trim().substring(0, 20);
+
+  // ============================================================
+  // 教育经历提取 - 多策略
+  // ============================================================
+  const education = [];
+
+  // 策略1：识别教育经历段落，从段落内逐行解析（段落内条目间可能有空行，匹配到下一个大标题为止）
+  const eduSectionMatch = text.match(/(?:教育经历|教育背景|学历背景|Education|Educational Background)[：:\s]*\n([\s\S]*?)(?=\n(?:工作经历|工作背景|工作经验|项目经历|专业技能|自我评价|Work Experience|Projects|Skills|自我)|$)/i);
+  if (eduSectionMatch) {
+    const eduText = eduSectionMatch[1];
+    // 按行拆分，将连续行合并为一条记录
+    const lines = eduText.split('\n').map(l => l.trim()).filter(l => l);
+    let currentEdu = null;
+    for (const line of lines) {
+      // 尝试匹配含时间+学校的行（可能同时包含专业和学历）
+      // 格式：时间范围 学校名 [专业] [学历]
+      const fullLine = line.match(/(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)\s+([\u4e00-\u9fa5\w]+(?:大学|学院|学校|School|University|Institute|College))\s+([\u4e00-\u9fa5\w]+.*?)?\s*(本科|硕士|博士|大专|专科|研究生|MBA|Bachelor|Master|PhD|Doctor)?\s*$/i);
+      // 也有可能是 "学校名 时间" 的格式
+      const schoolTime = line.match(/([\u4e00-\u9fa5\w]+(?:大学|学院|学校|School|University|Institute|College))\s+(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)/i);
+
+      if (fullLine || schoolTime) {
+        if (currentEdu) education.push(currentEdu);
+        const m = fullLine || schoolTime;
+        const isTimeFirst = !!fullLine;
+        let major = '';
+        let degree = '';
+        if (isTimeFirst) {
+          degree = m[5] || '';
+          major = (m[4] || '').replace(/\s*(本科|硕士|博士|大专|专科|研究生|MBA|Bachelor|Master|PhD|Doctor)\s*$/i, '').trim();
+        }
+        currentEdu = {
+          school: isTimeFirst ? m[3] : m[1],
+          major,
+          degree,
+          startDate: isTimeFirst ? m[1].replace(/[./]/g, '-') : m[2].replace(/[./]/g, '-'),
+          endDate: /至今|present/i.test(isTimeFirst ? m[2] : m[3]) ? '至今' : (isTimeFirst ? m[2] : m[3]).replace(/[./]/g, '-'),
+        };
+      } else if (currentEdu) {
+        // 附加行：可能是专业/学历
+        const degMatch = line.match(/(本科|硕士|博士|大专|专科|研究生|MBA|Bachelor|Master|PhD|Doctor)/i);
+        if (degMatch && !currentEdu.degree) {
+          currentEdu.degree = degMatch[1];
+        }
+        // 专业匹配：非时间行，非学历关键词，短文本
+        if (!line.match(/^\d{4}/) && !degMatch && line.length < 30 && !currentEdu.major) {
+          currentEdu.major = line.replace(/[\s|｜，,]+$/, '');
+        }
+      } else {
+        // 还没有当前教育条目，尝试宽松匹配
+        const looseMatch = line.match(/(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)/);
+        if (looseMatch) {
+          currentEdu = {
+            school: '',
+            major: '',
+            degree: '',
+            startDate: looseMatch[1].replace(/[./]/g, '-'),
+            endDate: /至今|present/i.test(looseMatch[2]) ? '至今' : looseMatch[2].replace(/[./]/g, '-'),
+          };
+        }
+      }
+    }
+    if (currentEdu) education.push(currentEdu);
+  }
+
+  // 策略2：全文正则兜底 - 匹配 时间范围+学校名
+  if (education.length === 0) {
+    const eduPattern = /(\d{4}[./-]\d{1,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{1,2}|至今|present)\s+([\u4e00-\u9fa5\w]+(?:大学|学院|学校|School|University|Institute|College))\s*([\u4e00-\u9fa5\w]+)?\s*(本科|硕士|博士|大专|专科|研究生|MBA|Bachelor|Master|PhD|Doctor)?/gi;
+    let eduMatch;
+    while ((eduMatch = eduPattern.exec(text)) !== null) {
+      education.push({
+        school: eduMatch[3],
+        major: eduMatch[4] || '',
+        degree: eduMatch[5] || '',
+        startDate: eduMatch[1].replace(/[./]/g, '-'),
+        endDate: /至今|present/i.test(eduMatch[2]) ? '至今' : eduMatch[2].replace(/[./]/g, '-'),
+      });
+    }
+  }
+
+  // 策略3：单独出现的学校名（没有时间范围）
+  if (education.length === 0) {
+    const schoolOnly = text.match(/([\u4e00-\u9fa5\w]+(?:大学|学院|学校))/g);
+    if (schoolOnly) {
+      schoolOnly.forEach(s => {
+        education.push({ school: s, major: '', degree: '', startDate: '', endDate: '' });
+      });
+    }
+  }
+
+  if (education.length > 0) result.education = education;
+
+  // ============================================================
+  // 工作经历提取 - 多策略
+  // ============================================================
+  const workExperience = [];
+
+  // 策略1：识别工作经历段落（段落内可能有多条记录，条目间可能有空行，所以匹配到下一个大标题为止）
+  const workSectionMatch = text.match(/(?:工作经历|工作经验|工作背景|Work Experience|Employment History|职业经历)[：:\s]*\n([\s\S]*?)(?=\n(?:教育经历|项目经历|专业技能|自我评价|Education|Projects|Skills|自我)|$)/i);
+  if (workSectionMatch) {
+    const workText = workSectionMatch[1];
+    const lines = workText.split('\n').map(l => l.trim()).filter(l => l);
+    let currentWork = null;
+
+    for (const line of lines) {
+      // 匹配含时间+公司名的行
+      const timeCompany = line.match(/(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)\s+([\u4e00-\u9fa5\w]+(?:公司|科技|集团|有限|Tech|Inc|Corp|Ltd|Company|Group|LLC))/i);
+      const companyTime = line.match(/([\u4e00-\u9fa5\w]+(?:公司|科技|集团|有限|Tech|Inc|Corp|Ltd|Company|Group|LLC))\s+(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)/i);
+
+      if (timeCompany || companyTime) {
+        if (currentWork) workExperience.push(currentWork);
+        const m = timeCompany || companyTime;
+        const companyIdx = timeCompany ? 3 : 1;
+        const startIdx = timeCompany ? 1 : 2;
+        const endIdx = timeCompany ? 2 : 3;
+        currentWork = {
+          company: m[companyIdx],
+          position: '',
+          department: '',
+          startDate: m[startIdx].replace(/[./]/g, '-'),
+          endDate: /至今|present/i.test(m[endIdx]) ? '至今' : m[endIdx].replace(/[./]/g, '-'),
+          isCurrent: /至今|present/i.test(m[endIdx]),
+          description: '',
+          achievements: [],
+        };
+      } else if (currentWork) {
+        // 附加行：可能是职位
+        const posMatch = line.match(/(?:职位|岗位|职务|Position|Title|Role)\s*[:：]\s*(.+)/i);
+        if (posMatch && !currentWork.position) {
+          currentWork.position = posMatch[1].trim();
+        } else if (!currentWork.position && line.length < 30 && !line.match(/^\d{4}/) && !line.match(/^(?:负责|参与|主导|完成|推动)/)) {
+          // 短行可能是职位名
+          currentWork.position = line;
+        } else if (line.match(/^(?:负责|参与|主导|完成|推动|开发|设计|优化|实现|搭建|管理|带领)/)) {
+          // 工作描述
+          if (currentWork.description) currentWork.description += '\n' + line;
+          else currentWork.description = line;
+        }
+      } else {
+        // 宽松匹配
+        const looseCompany = line.match(/([\u4e00-\u9fa5\w]+(?:公司|科技|集团|有限|Tech|Inc|Corp|Ltd|Company|Group|LLC))/);
+        if (looseCompany) {
+          currentWork = {
+            company: looseCompany[1],
+            position: '',
+            department: '',
+            startDate: '',
+            endDate: '',
+            isCurrent: false,
+            description: '',
+            achievements: [],
+          };
+        }
+      }
+    }
+    if (currentWork) workExperience.push(currentWork);
+  }
+
+  // 策略2：全文正则兜底 - 匹配 时间范围+公司名
+  if (workExperience.length === 0) {
+    const workPattern = /(\d{4}[./-]\d{1,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{1,2}|至今|present)\s+([\u4e00-\u9fa5\w]+(?:公司|科技|集团|有限|Tech|Inc|Corp|Ltd|Company|Group|LLC))/gi;
+    let workMatch;
+    while ((workMatch = workPattern.exec(text)) !== null) {
+      workExperience.push({
+        company: workMatch[3],
+        position: '',
+        department: '',
+        startDate: workMatch[1].replace(/[./]/g, '-'),
+        endDate: /至今|present/i.test(workMatch[2]) ? '至今' : workMatch[2].replace(/[./]/g, '-'),
+        isCurrent: /至今|present/i.test(workMatch[2]),
+        description: '',
+        achievements: [],
+      });
+    }
+  }
+
+  // 策略3：单独出现的公司名
+  if (workExperience.length === 0) {
+    const companyOnly = text.match(/([\u4e00-\u9fa5\w]+(?:公司|科技|集团|有限))/g);
+    if (companyOnly) {
+      companyOnly.forEach(c => {
+        workExperience.push({ company: c, position: '', department: '', startDate: '', endDate: '', isCurrent: false, description: '', achievements: [] });
+      });
+    }
+  }
+
+  if (workExperience.length > 0) result.workExperience = workExperience;
+
+  // ============================================================
+  // 项目经历提取 - 多策略
+  // ============================================================
+  const projects = [];
+
+  // 策略1：识别项目经历段落
+  const projSectionMatch = text.match(/(?:项目经历|项目经验|项目背景|Project Experience|Projects|Key Projects)[：:\s]*\n([\s\S]*?)(?=\n(?:教育经历|工作经历|专业技能|自我评价|Education|Work Experience|Skills|证书|自我)|$)/i);
+  if (projSectionMatch) {
+    const projText = projSectionMatch[1];
+    const lines = projText.split('\n').map(l => l.trim()).filter(l => l);
+    let currentProj = null;
+
+    for (const line of lines) {
+      // 匹配含时间+项目名的行
+      const timeProj = line.match(/(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)\s+(.+)/i);
+      // 匹配项目名+时间的行
+      const projTime = line.match(/(.+?)\s+(\d{4}[./-]\d{0,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{0,2}|至今|present)/i);
+      // 匹配"项目名：xxx"或"项目名称：xxx"
+      const projNameLine = line.match(/(?:项目名|项目名称|Project)\s*[:：]\s*(.+)/i);
+
+      if (timeProj || projTime) {
+        if (currentProj) projects.push(currentProj);
+        const m = timeProj || projTime;
+        const isTimeFirst = !!timeProj;
+        const projName = isTimeFirst ? m[3].trim() : m[1].trim();
+        currentProj = {
+          name: projName.replace(/\s*[:：]\s*.*$/, '').substring(0, 80),
+          role: '',
+          startDate: (isTimeFirst ? m[1] : m[2]).replace(/[./]/g, '-'),
+          endDate: /至今|present/i.test(isTimeFirst ? m[2] : m[3]) ? '至今' : (isTimeFirst ? m[2] : m[3]).replace(/[./]/g, '-'),
+          description: '',
+          technologies: [],
+        };
+      } else if (projNameLine) {
+        if (currentProj) projects.push(currentProj);
+        currentProj = {
+          name: projNameLine[1].trim().substring(0, 80),
+          role: '',
+          startDate: '',
+          endDate: '',
+          description: '',
+          technologies: [],
+        };
+      } else if (currentProj) {
+        // 附加行：可能是角色/描述/技术栈
+        const roleMatch = line.match(/(?:角色|职责|担任|Role|Position)\s*[:：]\s*(.+)/i);
+        if (roleMatch && !currentProj.role) {
+          currentProj.role = roleMatch[1].trim();
+        } else if (line.match(/^(?:负责|参与|主导|完成|推动|开发|设计|优化|实现|搭建|管理|带领|构建|改造|重构)/)) {
+          // 项目描述
+          if (currentProj.description) currentProj.description += '\n' + line;
+          else currentProj.description = line;
+        } else if (line.match(/(?:技术栈|使用技术|Tech|Stack|技术)\s*[:：]/i)) {
+          // 技术栈行
+          const techStr = line.replace(/.*?[:：]\s*/, '');
+          currentProj.technologies = techStr.split(/[,，、/|;\s]+/).map(t => t.trim()).filter(t => t && t.length < 30);
+        } else if (!currentProj.role && line.length < 30 && !line.match(/^\d{4}/) && !line.match(/^(?:负责|参与|主导|完成|推动|开发|设计)/)) {
+          // 短行可能是角色名
+          currentProj.role = line;
+        } else if (line.match(/^(?:负责|参与|主导|完成|推动|开发|设计|优化|实现|搭建|管理|带领|构建|改造|重构)/)) {
+          if (currentProj.description) currentProj.description += '\n' + line;
+          else currentProj.description = line;
+        }
+      } else {
+        // 宽松匹配：尝试匹配"项目名"开头的行
+        const looseProj = line.match(/^[•·\-\d.]+\s*(.{4,80})/);
+        if (looseProj && !looseProj[1].match(/^\d{4}/)) {
+          currentProj = {
+            name: looseProj[1].trim(),
+            role: '',
+            startDate: '',
+            endDate: '',
+            description: '',
+            technologies: [],
+          };
+        }
+      }
+    }
+    if (currentProj) projects.push(currentProj);
+  }
+
+  // 策略2：全文正则兜底 - 匹配 时间范围+项目名关键词
+  if (projects.length === 0) {
+    const projPattern = /(\d{4}[./-]\d{1,2})\s*[~\-至到—–]\s*(\d{4}[./-]\d{1,2}|至今|present)\s+(?:项目\s*[:：]?\s*)?(.{4,80}?)(?:\s*(?:项目|系统|平台|工具|应用|App|网站|小程序))/gi;
+    let projMatch;
+    while ((projMatch = projPattern.exec(text)) !== null) {
+      const name = projMatch[3].trim();
+      if (name && !projects.find(p => p.name === name)) {
+        projects.push({
+          name: name.substring(0, 80),
+          role: '',
+          startDate: projMatch[1].replace(/[./]/g, '-'),
+          endDate: /至今|present/i.test(projMatch[2]) ? '至今' : projMatch[2].replace(/[./]/g, '-'),
+          description: '',
+          technologies: [],
+        });
+      }
+    }
+  }
+
+  // 策略3：匹配"项目名：xxx"或"项目名称：xxx"格式（不在段落内的情况）
+  if (projects.length === 0) {
+    const namedProjPattern = /(?:项目名|项目名称|Project Name)\s*[:：]\s*(.{4,80})/gi;
+    let namedMatch;
+    while ((namedMatch = namedProjPattern.exec(text)) !== null) {
+      const name = namedMatch[1].trim();
+      if (name && !projects.find(p => p.name === name)) {
+        projects.push({
+          name: name.substring(0, 80),
+          role: '',
+          startDate: '',
+          endDate: '',
+          description: '',
+          technologies: [],
+        });
+      }
+    }
+  }
+
+  if (projects.length > 0) result.projects = projects;
+
+  // ============================================================
+  // 技能提取 - 多策略（改进版：过滤垃圾数据，从描述中提取关键词）
+  // ============================================================
+  const allSkills = [];
+
+  // --- 通用工具函数 ---
+  // 检测是否包含乱码（常见于PDF编码错误，如"寮€鍙?"、"鍙戣繘"等）
+  function hasGarbledText(s) {
+    if (!s || s.length < 1) return false;
+    // 常见 GBK→UTF-8 误读乱码字符（拉丁扩展区字符，正常中文简历中不会出现）
+    const garbledPattern = /[\u00c0-\u00ff]{2,}|[鍏寮鍙鍙戣繘棰勬湡缁撴灉鎿嶄綔缂栧啓娴嬭瘯鎼鍩轰簮ĘľĎ°žŔúš¤łĚĘŚÓ˘ÓďbźśĆŐÍ¨ť°śţŇŇ]/;
+    if (garbledPattern.test(s)) return true;
+    // 非标准字符比例过高
+    const nonStandardChars = s.replace(/[\u4e00-\u9fa5a-zA-Z0-9\s\+\-\/\.\,\，\、\(\)（）#]/g, '');
+    if (nonStandardChars.length > s.length * 0.3) return true;
+    return false;
+  }
+  // 检测是否是整句描述（而非技能关键词）
+  function isDescriptionSentence(s) {
+    // 包含完整动词+宾语结构，如"熟练掌握XXX"、"具有良好的XXX"
+    if (/^(?:熟练|精通|掌握|熟悉|了解|能够|具备|具有|擅长|会|懂).{2,}/.test(s)) return true;
+    // 超过15个字符且包含中文标点或连词，大概率是描述句
+    if (s.length > 15 && /[，、；的和等以及中]/.test(s)) return true;
+    return false;
+  }
+  // 从描述句中提取技术关键词
+  const techKeywordsList = [
+    'Java', 'Python', 'JavaScript', 'TypeScript', 'C\\+\\+', 'C#', 'Go', 'Rust', 'Swift', 'Kotlin',
+    'React', 'Vue', 'Angular', 'Node\\.js', 'Spring', 'SpringMVC', 'Mybatis', 'MyBatis', 'Django', 'Flask', 'Express',
+    'MySQL', 'PostgreSQL', 'MongoDB', 'Redis', 'Oracle', 'SQL Server', 'sqlServer', 'SqlServer', 'SQL',
+    'Docker', 'Kubernetes', 'AWS', 'Azure', 'GCP', 'Linux', 'Git',
+    'HTML', 'CSS', 'Sass', 'Webpack', 'Vite', 'JSP', 'Jsp', 'jsp',
+    'Servlet', 'servlet', 'Jquery', 'jQuery', 'jquery',
+    'TensorFlow', 'PyTorch', 'Pandas', 'NumPy',
+    'Flutter', 'React Native', 'iOS', 'Android',
+    'Elasticsearch', 'Kafka', 'RabbitMQ', 'Nginx',
+    'Jenkins', 'CI/CD', 'DevOps', 'Agile', 'Scrum',
+    'Postman', 'postman', 'posmant', 'JMeter', 'jmeter', 'jemeter', 'Selenium', 'selenium',
+    'Tomcat', 'tomcat', 'Maven', 'maven',
+    'JUnit', 'unittest', 'TestNG',
+    'PhotoShop', 'Photoshop',
+    'Eclipse', 'eclipse', 'IDEA', 'idea', 'PyCharm', 'pycharm',
+    'Office', 'Word', 'Excel', 'PPT',
+  ];
+  function extractTechKeywordsFromText(t) {
+    const found = [];
+    const pattern = new RegExp(`(${techKeywordsList.join('|')})`, 'gi');
+    let m;
+    while ((m = pattern.exec(t)) !== null) {
+      const name = m[1];
+      // 使用标准名称映射进行规范化
+      const normalizedName = standardTechName(name);
+      if (!found.find(f => f.toLowerCase() === name.toLowerCase())) {
+        found.push(normalizedName);
+      }
+    }
+    return found;
+  }
+  // 技术名称标准品牌大小写映射
+  function standardTechName(name) {
+    const nameMap = {
+      'javascript': 'JavaScript', 'typescript': 'TypeScript',
+      'java': 'Java', 'python': 'Python', 'jquery': 'jQuery',
+      'jsp': 'JSP', 'html': 'HTML', 'css': 'CSS', 'sql': 'SQL',
+      'mysql': 'MySQL', 'postgresql': 'PostgreSQL', 'mongodb': 'MongoDB',
+      'redis': 'Redis', 'oracle': 'Oracle', 'sqlserver': 'SQL Server', 'sql server': 'SQL Server',
+      'spring': 'Spring', 'springmvc': 'SpringMVC', 'mybatis': 'MyBatis',
+      'servlet': 'Servlet', 'tomcat': 'Tomcat', 'maven': 'Maven',
+      'docker': 'Docker', 'kubernetes': 'Kubernetes',
+      'linux': 'Linux', 'git': 'Git', 'nginx': 'Nginx',
+      'postman': 'Postman', 'posmant': 'Postman',  // 常见拼写错误
+      'jmeter': 'JMeter', 'jemeter': 'JMeter',  // 常见拼写错误
+      'selenium': 'Selenium', 'jenkins': 'Jenkins',
+      'photoshop': 'PhotoShop', 'photoshop': 'PhotoShop',
+      'node.js': 'Node.js', 'nodejs': 'Node.js',
+      'react': 'React', 'vue': 'Vue', 'angular': 'Angular',
+      'django': 'Django', 'flask': 'Flask', 'express': 'Express',
+      'tensorflow': 'TensorFlow', 'pytorch': 'PyTorch',
+      'pandas': 'Pandas', 'numpy': 'NumPy',
+      'flutter': 'Flutter', 'ios': 'iOS', 'android': 'Android',
+      'elasticsearch': 'Elasticsearch', 'kafka': 'Kafka', 'rabbitmq': 'RabbitMQ',
+      'aws': 'AWS', 'azure': 'Azure', 'gcp': 'GCP',
+      'sass': 'Sass', 'webpack': 'Webpack', 'vite': 'Vite',
+      'junit': 'JUnit', 'unittest': 'unittest', 'testng': 'TestNG',
+      'c++': 'C++', 'c#': 'C#', 'go': 'Go', 'rust': 'Rust', 'swift': 'Swift', 'kotlin': 'Kotlin',
+      'ci/cd': 'CI/CD', 'devops': 'DevOps', 'agile': 'Agile', 'scrum': 'Scrum',
+      'react native': 'React Native',
+      'eclipse': 'Eclipse', 'idea': 'IDEA', 'pycharm': 'PyCharm',
+      'office': 'Office', 'word': 'Word', 'excel': 'Excel', 'ppt': 'PPT',
+    };
+    return nameMap[name.toLowerCase()] || (name.charAt(0).toUpperCase() + name.slice(1).toLowerCase());
+  }
+  // 推断技能等级
+  function inferLevel(desc) {
+    if (/精通|专家|expert/i.test(desc)) return 'expert';
+    if (/熟练|advanced|高手/i.test(desc)) return 'advanced';
+    if (/熟悉|掌握|intermediate/i.test(desc)) return 'intermediate';
+    if (/了解|入门|beginner/i.test(desc)) return 'beginner';
+    return 'intermediate';
+  }
+  // 添加技能（去重）
+  function addSkill(name, level) {
+    if (!name || name.length < 2 || name.length > 25) return;
+    if (hasGarbledText(name)) return;
+    // 过滤纯数字、纯标点、日期片段
+    if (/^[\d\s/\\\-–—.,;:;！？!?，。、]+$/.test(name)) return;
+    if (/^\/\d+$/.test(name)) return;
+    // 过滤纯符号（如 "?"、"•"、"⚫"）
+    if (/^[^\u4e00-\u9fa5a-zA-Z0-9]+$/.test(name)) return;
+    // 过滤包含过多非CJK/非ASCII字符的条目（如 "ČíźţżŞˇ˘" 这种纯拉丁扩展乱码）
+    const nonStandardChars = name.replace(/[\u4e00-\u9fa5a-zA-Z0-9\s\+\-\/\.#]/g, '');
+    if (nonStandardChars.length > name.length * 0.4) return;
+    // 过滤常见非技能词
+    const blacklist = [
+      '教育背景', '工作经历', '项目经历', '自我评价', '求职意向', '基本信息', '个人简历',
+      '实习经历', '校园经历', '其它证书', '证书', '主修课程',
+      '包括', '范围', '要求', '描述', '题目', '以及', '的', '和', '等', '中', '在', '使用',
+      '进行', '具有', '能够', '拥有', '擅长', '良好', '较强', '积极', '善于',
+      '注册', '登录', '讲解', '答疑', '发现', '提出', '分析', '书写', '设计',
+      '搭建', '编写', '构建', '运行', '输出', '测试', '开发', '管理',
+      '现象', '步骤', '原因', '方案', '目的', '环境', '结果', '流程',
+      '后台管理系统项目描述', '个人信息接口',
+      '协助', '负责', '整理', '维护', '检查', '监督', '配合', '完成', '参加', '举办',
+      '策划', '组织', '记录', '归档', '修改', '准备', '维持',
+    ];
+    if (blacklist.includes(name)) return;
+    // 过滤包含工作/实习描述特征的条目（超过6个中文字符且不含技术关键词）
+    const hasTechKeyword = extractTechKeywordsFromText(name).length > 0;
+    if (!hasTechKeyword && /助教|实习|老师|干事|培训|课堂|学生|教学|公司|生产|检测|策划/.test(name)) return;
+    // 过滤包含"项目描述"等标志词的条目
+    if (/项目描述|接口测试|性能测试|自动化测试|软件测试/.test(name) && name.length > 8) return;
+    // 过滤过长的纯中文描述（>15字且无技术关键词，大概率是工作描述）
+    if (!hasTechKeyword && /^[\u4e00-\u9fa5，、。；]+$/.test(name) && name.length > 15) return;
+    const existing = allSkills.find(s => s.name.toLowerCase() === name.toLowerCase() || standardTechName(s.name) === standardTechName(name));
+    if (!existing) {
+      allSkills.push({ name: standardTechName(name) || name, level: level || 'intermediate' });
+    }
+  }
+
+  // 策略0：在"专业技能"标题前后搜索 ⚫/• 开头的技能描述条目
+  // PDF 文本顺序有时会打乱，技能条目可能出现在"专业技能"标题之前
+  // 关键：限制搜索范围，避免把实习经历、校园经历等 • 条目也捕获
+  const skillTitleIdx = text.search(/(?:专业技能|技术特长|核心技能|Skills|Technologies|Technical Skills)/i);
+  if (skillTitleIdx >= 0) {
+    // 在标题前后各 800 字符范围内搜索（技能条目通常紧跟标题）
+    const searchStart = Math.max(0, skillTitleIdx - 800);
+    const searchEnd = Math.min(text.length, skillTitleIdx + 800);
+    const nearbyText = text.substring(searchStart, searchEnd);
+    const bulletItems = nearbyText.match(/[⚫•·][^\n⚫•]+/g);
+    if (bulletItems) {
+      bulletItems.forEach(item => {
+        const cleaned = item.replace(/^[⚫•·\s]+/, '').trim();
+        if (!cleaned || cleaned.length < 2 || hasGarbledText(cleaned)) return;
+        // 只处理包含技能描述特征的条目
+        if (/^(?:熟练|精通|掌握|熟悉|了解|能够|具备|具有|擅长|会|懂|计算机|编程|开发|数据库|框架|语言)/.test(cleaned)) {
+          const keywords = extractTechKeywordsFromText(cleaned);
+          const level = inferLevel(cleaned);
+          if (keywords.length > 0) {
+            keywords.forEach(kw => addSkill(kw, level));
+          } else {
+            // 尝试提取"熟练掌握XXX"中的XXX
+            const skillMatch = cleaned.match(/(?:熟练掌握|精通|熟悉|掌握|了解|擅长)\s*([A-Za-z\u4e00-\u9fa5\/\+\s]{2,20}?)(?:，|。|、|等|的|以及|（|$)/);
+            if (skillMatch) {
+              let skillName = skillMatch[1].trim().replace(/等$/, '').replace(/的.*$/, '').trim();
+              if (skillName.length >= 2 && skillName.length <= 20 && !hasGarbledText(skillName)) {
+                addSkill(skillName, level);
+              }
+            }
+          }
+        } else if (/^[A-Za-z]/.test(cleaned) && cleaned.length <= 30) {
+          // 以英文字母开头的短条目可能是技能名
+          const keywords = extractTechKeywordsFromText(cleaned);
+          if (keywords.length > 0) {
+            keywords.forEach(kw => addSkill(kw, inferLevel(cleaned)));
+          }
+        }
+      });
+    }
+  }
+
+  // 策略1：从技能/专长段落中提取（改进：按条目分割，而非按所有标点分割）
+  const skillSection = text.match(/(?:专业技能|技术特长|核心技能|Skills|Technologies|Technical Skills)[：:\s]*\n?([\s\S]*?)(?=\n(?:工作经历|实习经历|教育经历|项目经历|自我评价|校园经历|证书|简历|Work|Education|Projects|自我)|$)/i);
+  if (skillSection) {
+    const sectionText = skillSection[1].trim();
+    // 按 • 或换行分割成条目（每条是一个完整描述）
+    const items = sectionText.split(/[•·\n]/)
+      .map(s => s.trim().replace(/^[\-–—\d.\s]+/, ''))
+      .filter(s => s.length > 0);
+
+    items.forEach(item => {
+      if (hasGarbledText(item)) return;
+      // 先清理常见PDF乱码字符（¡¢等），避免阻断关键词匹配
+      const cleanItem = item.replace(/[¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿]/g, ',');
+      if (item.length > 100) return; // 过滤过长的段落
+
+      if (isDescriptionSentence(item)) {
+        // 是描述句：提取其中的技术关键词（使用清理后的文本）
+        const keywords = extractTechKeywordsFromText(cleanItem);
+        const level = inferLevel(item);
+        if (keywords.length > 0) {
+          keywords.forEach(kw => addSkill(kw, level));
+        } else {
+          // 没提取到关键词，但可能是非技术类技能描述
+          // 尝试提取"熟练掌握XXX"中的XXX
+          const skillMatch = cleanItem.match(/(?:熟练掌握|精通|熟悉|掌握|了解|擅长)\s*([A-Za-z\u4e00-\u9fa5\/\+\s]{2,20}?)(?:，|。|、|等|的|以及|（|$)/);
+          if (skillMatch) {
+            let skillName = skillMatch[1].trim().replace(/等$/, '').replace(/的.*$/, '').trim();
+            if (skillName.length >= 2 && skillName.length <= 20 && !hasGarbledText(skillName)) {
+              addSkill(skillName, level);
+            }
+          }
+        }
+      } else {
+        // 不是描述句，可能是简短技能名或标签式列表
+        // 按顿号、逗号分割短条目
+        if (cleanItem.length <= 25) {
+          // 短条目：尝试提取关键词或直接添加
+          const keywords = extractTechKeywordsFromText(cleanItem);
+          if (keywords.length > 0) {
+            keywords.forEach(kw => addSkill(kw, 'intermediate'));
+          } else {
+            addSkill(cleanItem, 'intermediate');
+          }
+        } else {
+          // 中等长度，先尝试提取关键词（使用清理后的文本）
+          const keywords = extractTechKeywordsFromText(cleanItem);
+          const level = inferLevel(item);
+          if (keywords.length > 0) {
+            keywords.forEach(kw => addSkill(kw, level));
+          } else if (cleanItem.length <= 40) {
+            addSkill(cleanItem, 'intermediate');
+          }
+        }
+      }
+    });
+  }
+
+  // 策略1.5：从"主修课程"行提取技能（教育背景中的课程描述常含技术栈）
+  const courseLine = text.match(/(?:主修课程|课程|Courses)\s*[:：]?\s*(.+)/i);
+  if (courseLine) {
+    const keywords = extractTechKeywordsFromText(courseLine[1]);
+    keywords.forEach(kw => addSkill(kw, 'intermediate'));
+  }
+
+  // 策略2：从标签行提取（如 "技能标签：Java / Python / React"）
+  const tagLine = text.match(/(?:技能标签|标签|Tags)\s*[:：]\s*(.+)/i);
+  if (tagLine) {
+    tagLine[1].split(/[/|、,，\s]+/).forEach(s => {
+      const name = s.trim();
+      if (name && name.length > 0 && name.length < 30 && !hasGarbledText(name)) {
+        addSkill(name, 'intermediate');
+      }
+    });
+  }
+
+  // 策略3：从全文提取常见技术栈关键词（作为补充，不与策略1重复）
+  // 先清理全文中的PDF乱码字符，避免阻断关键词边界
+  const cleanText = text.replace(/[¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿]/g, ' ');
+  const techPattern = new RegExp(`(?:^|[\\s,，、/|(;（\\+])(${techKeywordsList.join('|')})(?:$|[\\s,，、/|);）\\+])`, 'gi');
+  let techMatch;
+  while ((techMatch = techPattern.exec(cleanText)) !== null) {
+    const name = techMatch[1];
+    const normalizedName = standardTechName(name);
+    addSkill(normalizedName, 'intermediate');
+  }
+
+  if (allSkills.length > 0) result.skills = allSkills;
+
+  // 期望薪资
+  const salaryMatch = text.match(/(?:期望薪资|期望薪酬|薪资要求|Expected Salary)\s*[:：]?\s*(\d+)[kK万]?\s*[-~至到]\s*(\d+)[kK万]?/);
+  if (salaryMatch) {
+    const unit = /万/.test(text.match(/(?:期望薪资|期望薪酬).+/)?.[0] || '') ? 10000 : 1000;
+    result.expectedSalary = { min: parseInt(salaryMatch[1]) * unit, max: parseInt(salaryMatch[2]) * unit };
+  }
+
+  // 如果没提取到姓名，尝试多种回退策略
+  if (!result.name) {
+    const firstLine = text.split('\n').find(l => l.trim().length >= 2 && /^[\u4e00-\u9fa5]{2,4}$/.test(l.trim()));
+    if (firstLine) {
+      result.name = firstLine.trim();
+    } else {
+      const lineName = text.match(/^([\u4e00-\u9fa5]{2,4})[\s|｜,，、]/m);
+      if (lineName) result.name = lineName[1];
+      else {
+        result.name = text.trim().substring(0, 10).split('\n')[0].trim() || '未知';
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 解析 PDF 文件
+ */
+async function parsePDF(buffer) {
+  const data = await pdfParse(buffer);
+  return data.text || '';
+}
+
+/**
+ * 解析 DOCX 文件
+ */
+async function parseDOCX(buffer) {
+  const result = await mammoth.extractRawText({ buffer });
+  return result.value || '';
+}
+
+/**
+ * 解析 Excel 文件 - 按行拼接文本
+ */
+function parseExcel(buffer) {
+  const workbook = XLSX.read(buffer, { type: 'buffer' });
+  const texts = [];
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+    for (const row of rows) {
+      const line = row.filter(c => c != null).map(c => String(c)).join('\t');
+      if (line.trim()) texts.push(line);
+    }
+  }
+  return texts.join('\n');
+}
+
+// ============================================================
+// 分块处理器 - 将单个文件拆分为多份简历
+// ============================================================
+
+/**
+ * Excel 分块处理器
+ * 将 Excel 的每一行数据（表头作为字段名）解析为一份独立简历
+ */
+function chunkExcel(buffer) {
+  const workbook = XLSX.read(buffer, { type: 'buffer' });
+  const chunks = [];
+
+  // 常见表头映射：中英文 → 标准字段
+  const headerMap = {
+    '姓名': 'name', '名字': 'name', 'name': 'name', '候选人': 'name',
+    '电话': 'phone', '手机': 'phone', '联系方式': 'phone', 'phone': 'phone', 'mobile': 'phone', 'tel': 'phone',
+    '邮箱': 'email', '邮件': 'email', 'email': 'email', 'e-mail': 'email',
+    '性别': 'gender', 'gender': 'gender',
+    '年龄': 'age', 'age': 'age',
+    '城市': 'location', '所在地': 'location', '现居': 'location', 'location': 'location', '地点': 'location',
+    '学历': 'degree', '最高学历': 'degree', 'degree': 'degree',
+    '学校': 'school', '毕业院校': 'school', 'school': 'school',
+    '专业': 'major', 'major': 'major',
+    '公司': 'company', '当前公司': 'company', '公司名称': 'company', 'company': 'company',
+    '职位': 'position', '当前职位': 'position', '岗位': 'position', 'position': 'position',
+    '技能': 'skills', '专业技能': 'skills', 'skills': 'skills',
+    '期望薪资': 'expectedSalary', '薪资要求': 'expectedSalary',
+    '来源': 'source', '渠道': 'source',
+    '工作经验': 'workYears', '工作年限': 'workYears',
+    '备注': 'notes', 'note': 'notes', 'remark': 'notes',
+    '自我评价': 'selfEvaluation', '简介': 'selfEvaluation',
+  };
+
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+
+    if (rows.length < 2) continue;
+
+    // 第一行作为表头
+    const rawHeaders = rows[0].map(h => String(h || '').trim().toLowerCase());
+    const mappedHeaders = rawHeaders.map(h => headerMap[h] || h);
+
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || row.every(c => c == null || String(c).trim() === '')) continue;
+
+      const record = {};
+      for (let j = 0; j < mappedHeaders.length; j++) {
+        const key = mappedHeaders[j];
+        const val = row[j] != null ? String(row[j]).trim() : '';
+        if (val) record[key] = val;
+      }
+
+      // 必须至少有姓名才视为有效简历行
+      if (record.name || record['姓名']) {
+        if (!record.name && record['姓名']) record.name = record['姓名'];
+
+        // 处理技能字段：逗号分隔转数组
+        if (typeof record.skills === 'string') {
+          record.skills = record.skills.split(/[,，、;；\/]/).map(s => ({ name: s.trim(), level: 'intermediate' })).filter(s => s.name);
+        } else if (!record.skills) {
+          record.skills = [];
+        }
+
+        // 处理年龄
+        if (typeof record.age === 'string') {
+          const num = parseInt(record.age);
+          if (!isNaN(num)) record.age = num;
+        }
+
+        // 组装原始文本
+        const textParts = [];
+        for (const [k, v] of Object.entries(record)) {
+          if (k === 'skills') continue;
+          textParts.push(`${k}: ${v}`);
+        }
+        record.rawContent = textParts.join('\n');
+
+        chunks.push({
+          chunkIndex: chunks.length,
+          source: 'excel',
+          sheetName,
+          rowIndex: i,
+          data: record,
+        });
+      }
+    }
+  }
+
+  return chunks;
+}
+
+/**
+ * 文本分块处理器
+ * 将包含多份简历的文本按分隔符/空行智能拆分
+ */
+function chunkText(text) {
+  if (!text || !text.trim()) return [];
+
+  const chunks = [];
+
+  // 常见简历分隔模式
+  // 1. 连续2行以上空行（降低门槛）
+  // 2. "------" / "======" / "******" 等分隔线
+  const separatorPattern = /(?:\n\s*\n\s*\n)+|(?:\n[-=*~#]{3,}\n)|(?:\n[=-]{3,}\n)/g;
+
+  const parts = text.split(separatorPattern).map(p => p.trim()).filter(p => p.length > 10);
+
+  if (parts.length <= 1) {
+    // 单份简历，直接返回
+    const parsed = parseResumeFromText(text);
+    // 即使解析结果为空对象，也返回这条（至少有 rawContent）
+    chunks.push({
+      chunkIndex: 0,
+      source: 'text',
+      data: { name: parsed.name || '未识别姓名', ...parsed },
+      rawContent: text,
+    });
+  } else {
+    // 多份简历
+    for (let i = 0; i < parts.length; i++) {
+      const parsed = parseResumeFromText(parts[i]);
+      chunks.push({
+        chunkIndex: i,
+        source: 'text',
+        data: { name: parsed.name || `简历${i + 1}`, ...parsed },
+        rawContent: parts[i],
+      });
+    }
+  }
+
+  return chunks;
+}
+
+/**
+ * POST /api/resumes/chunk-text  纯文本分块解析
+ *
+ * 接收粘贴的文本内容，按分隔符智能拆分为多份简历预览，不入库
+ */
+app.post('/api/resumes/chunk-text', (req, res) => {
+  try {
+    const { text, source } = req.body;
+
+    if (!text || !text.trim()) {
+      return res.status(400).json({ success: false, error: '文本内容为空' });
+    }
+
+    const chunks = chunkText(text);
+
+    if (chunks.length === 0) {
+      return res.json({ success: false, error: '未识别到有效简历数据' });
+    }
+
+    res.json({
+      success: true,
+      totalChunks: chunks.length,
+      chunks,
+      fileInfo: { name: '文本输入', size: Buffer.byteLength(text, 'utf8'), ext: 'txt', mimeType: 'text/plain' },
+    });
+  } catch (e) {
+    console.error('[文本分块解析失败]', e);
+    res.status(500).json({ success: false, error: `文本分块解析失败: ${e.message}` });
+  }
+});
+
+/**
+ * POST /api/resumes/chunk-parse  分块解析文件
+ * 
+ * 返回拆分后的多份简历预览，不入库
+ * 用户确认后再批量入库
+ */
+app.post('/api/resumes/chunk-parse', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: '未上传文件' });
+    }
+
+    const { originalname, buffer, mimetype, size } = req.file;
+    const ext = (originalname || '').split('.').pop().toLowerCase();
+    const allowedExts = ['pdf', 'docx', 'xls', 'xlsx', 'txt', 'md'];
+
+    if (!allowedExts.includes(ext)) {
+      return res.status(400).json({ success: false, error: `不支持的文件格式: .${ext}` });
+    }
+
+    let rawText = '';
+    let chunks = [];
+
+    if (ext === 'xls' || ext === 'xlsx') {
+      // Excel 直接走分块处理器
+      chunks = chunkExcel(buffer);
+    } else {
+      // PDF/DOCX/TXT/MD：先提取文本，再分块
+      switch (ext) {
+        case 'pdf':
+          rawText = await parsePDF(buffer);
+          break;
+        case 'docx':
+          rawText = await parseDOCX(buffer);
+          break;
+        case 'txt':
+        case 'md':
+          rawText = buffer.toString('utf-8');
+          break;
+      }
+
+      if (!rawText.trim()) {
+        const isPdf = ext === 'pdf';
+        const errorMsg = isPdf
+          ? '该PDF为扫描件/图片型，无法提取文字。请使用"AI 智能解析"按钮进行视觉解析，或将简历转为文字版PDF后重新上传'
+          : '文件内容为空或无法提取文本';
+        return res.json({ success: false, error: errorMsg, ext, originalname, isImagePdf: isPdf });
+      }
+
+      chunks = chunkText(rawText);
+    }
+
+    if (chunks.length === 0) {
+      return res.json({ success: false, error: '未识别到有效简历数据' });
+    }
+
+    res.json({
+      success: true,
+      totalChunks: chunks.length,
+      chunks,
+      fileInfo: { name: originalname, size, ext, mimeType: mimetype },
+    });
+  } catch (e) {
+    console.error('[分块解析失败]', e);
+    res.status(500).json({ success: false, error: `分块解析失败: ${e.message}` });
+  }
+});
+
+/**
+ * POST /api/resumes/chunk-save  批量保存分块结果
+ * 
+ * 接收前端确认后的分块数据，逐条入库
+ */
+app.post('/api/resumes/chunk-save', (req, res) => {
+  try {
+    const { chunks = [], source = 'upload', importMethod = 'upload' } = req.body;
+
+    if (!chunks.length) {
+      return res.status(400).json({ success: false, error: '无有效数据' });
+    }
+
+    const batchId = `BATCH${Date.now()}`;
+    const now = new Date().toISOString();
+    let successCount = 0;
+    let failCount = 0;
+    const results = [];
+
+    runWrite(`INSERT INTO import_batches VALUES (?,?,?,?,?,?,?,?,?)`, [
+      batchId, importMethod, source, chunks.length, 0, 0, now, null, 'running'
+    ]);
+
+    for (const chunk of chunks) {
+      try {
+        const libraryId = `LIB${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`;
+        const resume = {
+          id: chunk.id || `RES${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`,
+          source: chunk.source || source,
+          name: chunk.name || '未知姓名',
+          email: chunk.email,
+          phone: chunk.phone,
+          gender: chunk.gender,
+          age: chunk.age,
+          location: chunk.location,
+          education: chunk.education || [],
+          workExperience: chunk.workExperience || [],
+          skills: chunk.skills || [],
+          certifications: chunk.certifications || [],
+          projects: chunk.projects || [],
+          rawContent: chunk.rawContent || '',
+          expectedSalary: chunk.expectedSalary || (chunk.expectedSalaryMin || chunk.expectedSalaryMax ? { min: chunk.expectedSalaryMin, max: chunk.expectedSalaryMax } : undefined),
+          createdAt: now,
+          updatedAt: now,
+          status: 'parsed',
+          libraryId,
+          importMethod,
+          importBatchId: batchId,
+          originalSource: source,
+          isDuplicate: false,
+        };
+
+        const dup = findDuplicate(resume.name, resume.phone, resume.email, resume.sourceId);
+        if (dup) {
+          resume.libraryId = dup.library_id;
+          resume.isDuplicate = true;
+        }
+
+        insertResume(resume);
+        results.push({ libraryId: resume.libraryId, name: resume.name, isDuplicate: resume.isDuplicate });
+        successCount++;
+      } catch (e) {
+        results.push({ name: chunk.name, error: String(e) });
+        failCount++;
+      }
+    }
+
+    const completedAt = new Date().toISOString();
+    runWrite(
+      `UPDATE import_batches SET success_count=?, fail_count=?, completed_at=?, status='completed' WHERE id=?`,
+      [successCount, failCount, completedAt, batchId]
+    );
+
+    res.json({ success: true, batchId, successCount, failCount, total: chunks.length, results });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/**
+ * POST /api/resumes/parse  上传文件并解析
+ * 
+ * 支持 PDF、DOCX、XLS/XLSX、TXT/MD 格式
+ * 返回解析后的文本 + 提取的结构化数据
+ */
+app.post('/api/resumes/parse', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: '未上传文件' });
+    }
+
+    const { originalname, buffer, mimetype, size } = req.file;
+    const ext = (originalname || '').split('.').pop().toLowerCase();
+    const allowedExts = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'txt', 'md'];
+
+    if (!allowedExts.includes(ext)) {
+      return res.status(400).json({ success: false, error: `不支持的文件格式: .${ext}` });
+    }
+
+    let rawText = '';
+
+    // 按格式分别解析
+    switch (ext) {
+      case 'pdf':
+        rawText = await parsePDF(buffer);
+        break;
+      case 'docx':
+        rawText = await parseDOCX(buffer);
+        break;
+      case 'doc':
+        // .doc 格式 mammoth 不支持，返回提示
+        return res.status(400).json({ success: false, error: '暂不支持 .doc 格式，请转换为 .docx 后上传' });
+      case 'xls':
+      case 'xlsx':
+        rawText = parseExcel(buffer);
+        break;
+      case 'txt':
+      case 'md':
+        rawText = buffer.toString('utf-8');
+        break;
+      default:
+        return res.status(400).json({ success: false, error: `未知格式: .${ext}` });
+    }
+
+    if (!rawText.trim()) {
+      // 对 PDF 文件，特别提示可能是扫描件/图片型
+      const isPdf = ext === 'pdf';
+      const errorMsg = isPdf
+        ? '该PDF为扫描件/图片型，无法提取文字。请使用"AI 智能解析"按钮进行视觉解析，或将简历转为文字版PDF后重新上传'
+        : '文件内容为空或无法提取文本';
+      return res.json({ success: false, error: errorMsg, ext, originalname, isImagePdf: isPdf });
+    }
+
+    // 智能解析提取结构化数据
+    const parsed = parseResumeFromText(rawText);
+
+    // 构建简历记录
+    const now = new Date().toISOString();
+    const resume = {
+      id: `RES${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`,
+      source: req.body.source || 'upload',
+      name: parsed.name || originalname.replace(/\.[^/.]+$/, ''),
+      email: parsed.email,
+      phone: parsed.phone,
+      gender: parsed.gender,
+      age: parsed.age,
+      location: parsed.location,
+      education: parsed.education || [],
+      workExperience: parsed.workExperience || [],
+      skills: parsed.skills || [],
+      certifications: parsed.certifications || [],
+      projects: parsed.projects || [],
+      rawContent: rawText,
+      expectedSalary: parsed.expectedSalary,
+      expectedLocation: parsed.location,
+      createdAt: now,
+      updatedAt: now,
+      status: 'parsed',
+    };
+
+    // 保存到简历库
+    const libraryId = `LIB${Date.now()}${Math.random().toString(36).substr(2, 6).toUpperCase()}`;
+    insertResume({
+      ...resume,
+      libraryId,
+      importMethod: req.body.importMethod || 'upload',
+      originalSource: resume.source,
+      isDuplicate: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    res.json({
+      success: true,
+      libraryId,
+      resume,
+      parsedFields: Object.keys(parsed),
+      fileInfo: { name: originalname, size, ext, mimeType: mimetype },
+    });
+  } catch (e) {
+    console.error('[文件解析失败]', e);
+    res.status(500).json({ success: false, error: `文件解析失败: ${e.message}` });
+  }
+});
+
+/** PATCH /api/resumes/:id/status  更新简历状态 */
+app.patch('/api/resumes/:id/status', (req, res) => {
+  try {
+    const { status, notes, tags } = req.body;
+    const now = new Date().toISOString();
+
+    const row = queryOne('SELECT * FROM resumes WHERE library_id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ success: false, error: '简历不存在' });
+
+    let sql = 'UPDATE resumes SET status = ?, updated_at = ?';
+    const params = [status, now];
+
+    if (notes !== undefined) { sql += ', notes = ?'; params.push(notes); }
+    if (tags !== undefined)  { sql += ', tags = ?';  params.push(JSON.stringify(tags)); }
+
+    sql += ' WHERE library_id = ?';
+    params.push(req.params.id);
+
+    runWrite(sql, params);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** DELETE /api/resumes/:id  删除简历 */
+app.delete('/api/resumes/:id', (req, res) => {
+  try {
+    const row = queryOne('SELECT library_id FROM resumes WHERE library_id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ success: false, error: '简历不存在' });
+
+    db.run('DELETE FROM resume_education WHERE resume_id = ?', [req.params.id]);
+    db.run('DELETE FROM resume_work_experience WHERE resume_id = ?', [req.params.id]);
+    db.run('DELETE FROM resume_skills WHERE resume_id = ?', [req.params.id]);
+    db.run('DELETE FROM resume_projects WHERE resume_id = ?', [req.params.id]);
+    runWrite('DELETE FROM resumes WHERE library_id = ?', [req.params.id]);
+
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/resumes/batch-delete  批量删除简历 */
+app.post('/api/resumes/batch-delete', (req, res) => {
+  try {
+    const { ids } = req.body;
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: '请提供要删除的简历ID列表' });
+    }
+
+    let deletedCount = 0;
+    const notFound = [];
+
+    for (const id of ids) {
+      const row = queryOne('SELECT library_id FROM resumes WHERE library_id = ?', [id]);
+      if (!row) { notFound.push(id); continue; }
+
+      db.run('DELETE FROM resume_education WHERE resume_id = ?', [id]);
+      db.run('DELETE FROM resume_work_experience WHERE resume_id = ?', [id]);
+      db.run('DELETE FROM resume_skills WHERE resume_id = ?', [id]);
+      db.run('DELETE FROM resume_projects WHERE resume_id = ?', [id]);
+      runWrite('DELETE FROM resumes WHERE library_id = ?', [id]);
+      deletedCount++;
+    }
+
+    persistDB();
+    res.json({ success: true, deletedCount, notFound, total: ids.length });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ---- 统计 ----
+
+/** GET /api/stats  简历库统计 */
+app.get('/api/stats', (req, res) => {
+  try {
+    const total = queryOne('SELECT COUNT(*) as c FROM resumes').c;
+    const today = new Date().toISOString().split('T')[0];
+    const newToday = queryOne(`SELECT COUNT(*) as c FROM resumes WHERE created_at >= ?`, [today + 'T00:00:00']).c;
+    const pendingReview = queryOne(`SELECT COUNT(*) as c FROM resumes WHERE status = 'new'`).c;
+
+    const bySource = queryRows('SELECT original_source as source, COUNT(*) as count FROM resumes GROUP BY original_source');
+    const byStatus = queryRows('SELECT status, COUNT(*) as count FROM resumes GROUP BY status');
+
+    res.json({
+      success: true,
+      data: { total, newToday, pendingReview, bySource, byStatus }
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** GET /api/dashboard  仪表盘统计数据（依赖简历采集的真实数据） */
+app.get('/api/dashboard', (req, res) => {
+  try {
+    // 1. 基础统计
+    const total = queryOne('SELECT COUNT(*) as c FROM resumes').c;
+    const today = new Date().toISOString().split('T')[0];
+    const newToday = queryOne(`SELECT COUNT(*) as c FROM resumes WHERE created_at >= ?`, [today + 'T00:00:00']).c;
+    const pendingReview = queryOne(`SELECT COUNT(*) as c FROM resumes WHERE status IN ('new', 'parsed')`).c;
+
+    // 2. 来源分布（从 resumes 的 original_source 字段统计）
+    const sourceDistribution = queryRows(
+      'SELECT original_source as source, COUNT(*) as count FROM resumes WHERE original_source IS NOT NULL GROUP BY original_source ORDER BY count DESC'
+    );
+
+    // 3. 热门技能 TOP5（从 resume_skills 表统计）
+    let topSkills = [];
+    try {
+      topSkills = queryRows(
+        'SELECT name, COUNT(*) as count FROM resume_skills WHERE name IS NOT NULL AND name != "" GROUP BY name ORDER BY count DESC LIMIT 5'
+      );
+    } catch {
+      // resume_skills 表可能没有数据
+      topSkills = [];
+    }
+
+    // 4. 状态分布
+    const byStatus = queryRows('SELECT status, COUNT(*) as count FROM resumes GROUP BY status');
+
+    // 5. 最近7天每日新增趋势
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const recentTrend = queryRows(
+      `SELECT DATE(created_at) as date, COUNT(*) as count FROM resumes WHERE created_at >= ? GROUP BY DATE(created_at) ORDER BY date ASC`,
+      [sevenDaysAgo]
+    );
+
+    res.json({
+      success: true,
+      data: {
+        total,
+        newToday,
+        pendingReview,
+        sourceDistribution,
+        topSkills,
+        byStatus,
+        recentTrend
+      }
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ---- 导入批次 ----
+
+/** GET /api/batches  批次列表 */
+app.get('/api/batches', (req, res) => {
+  try {
+    const batches = queryRows('SELECT * FROM import_batches ORDER BY started_at DESC');
+    res.json({ success: true, data: batches });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ============================================================
+// 角色管理 API
+// ============================================================
+
+/** GET /api/roles  角色列表 */
+app.get('/api/roles', (req, res) => {
+  try {
+    const roles = queryRows('SELECT * FROM roles ORDER BY created_at ASC');
+    res.json({ success: true, data: roles });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/roles  新增角色 */
+app.post('/api/roles', (req, res) => {
+  try {
+    const id = `role_${Date.now()}${Math.random().toString(36).substr(2, 4)}`;
+    const now = new Date().toISOString();
+    const { name, label, description, permissions } = req.body;
+    runWrite(
+      "INSERT INTO roles (id, name, label, description, permissions, is_system, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+      [id, name, label || name, description || '', JSON.stringify(permissions || []), now, now]
+    );
+    res.json({ success: true, data: { id, name, label, description } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** PUT /api/roles/:id  更新角色 */
+app.put('/api/roles/:id', (req, res) => {
+  try {
+    const now = new Date().toISOString();
+    const { name, label, description, permissions } = req.body;
+    runWrite(
+      "UPDATE roles SET name=?, label=?, description=?, permissions=?, updated_at=? WHERE id=?",
+      [name, label || name, description || '', JSON.stringify(permissions || []), now, req.params.id]
+    );
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** DELETE /api/roles/:id  删除角色 */
+app.delete('/api/roles/:id', (req, res) => {
+  try {
+    const role = queryRows("SELECT * FROM roles WHERE id = ?", [req.params.id]);
+    if (role.length && role[0].is_system) {
+      return res.status(403).json({ success: false, error: '系统内置角色不可删除' });
+    }
+    runWrite("DELETE FROM roles WHERE id = ?", [req.params.id]);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ============================================================
+// 用户管理 API
+// ============================================================
+
+/** 将用户行转换为前端格式 */
+function rowToUser(row) {
+  if (!row) return null;
+  const roleNameMap = { admin: '系统管理员', hr_manager: 'HR经理', hr: 'HR专员', viewer: '只读用户' };
+  const role = queryRows("SELECT * FROM roles WHERE id = ?", [row.role_id]);
+  return {
+    id: row.id,
+    username: row.username,
+    name: row.name,
+    email: row.email,
+    phone: row.phone,
+    roleId: row.role_id,
+    roleName: role.length ? role[0].label : (roleNameMap[row.role_id] || '未知'),
+    rolePermissions: role.length ? JSON.parse(role[0].permissions || '[]') : [],
+    department: row.department,
+    status: row.status,
+    avatar: row.avatar,
+    lastLogin: row.last_login,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** GET /api/users  用户列表 */
+app.get('/api/users', (req, res) => {
+  try {
+    const rows = queryRows('SELECT * FROM users ORDER BY created_at ASC');
+    const users = rows.map(rowToUser);
+    res.json({ success: true, data: users });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** GET /api/users/:id  单个用户 */
+app.get('/api/users/:id', (req, res) => {
+  try {
+    const rows = queryRows('SELECT * FROM users WHERE id = ?', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ success: false, error: '用户不存在' });
+    res.json({ success: true, data: rowToUser(rows[0]) });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/users  新增用户 */
+app.post('/api/users', (req, res) => {
+  try {
+    const id = `user_${Date.now()}${Math.random().toString(36).substr(2, 4)}`;
+    const now = new Date().toISOString();
+    const { username, name, email, phone, roleId, department, status, avatar } = req.body;
+
+    // 检查用户名重复
+    const dup = db.exec("SELECT 1 FROM users WHERE username = ?", [username]);
+    if (dup[0] && dup[0].values.length > 0) {
+      return res.status(400).json({ success: false, error: '用户名已存在' });
+    }
+
+    runWrite(
+      "INSERT INTO users (id, username, name, email, phone, role_id, department, status, avatar, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [id, username, name || username, email || '', phone || '', roleId || 'role_hr', department || '', status || 'active', avatar || '', now, now]
+    );
+    res.json({ success: true, data: { id } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** PUT /api/users/:id  更新用户 */
+app.put('/api/users/:id', (req, res) => {
+  try {
+    const now = new Date().toISOString();
+    const { name, email, phone, roleId, department, status, avatar } = req.body;
+    runWrite(
+      "UPDATE users SET name=?, email=?, phone=?, role_id=?, department=?, status=?, avatar=?, updated_at=? WHERE id=?",
+      [name, email || '', phone || '', roleId, department || '', status || 'active', avatar || '', now, req.params.id]
+    );
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** DELETE /api/users/:id  删除用户 */
+app.delete('/api/users/:id', (req, res) => {
+  try {
+    if (req.params.id === 'user_admin') {
+      return res.status(403).json({ success: false, error: '默认管理员不可删除' });
+    }
+    runWrite("DELETE FROM users WHERE id = ?", [req.params.id]);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+// ============================================================
+// AI 简历解析
+// ============================================================
+
+/** GET /api/settings/ai-config  获取 AI 配置 */
+app.get('/api/settings/ai-config', (_req, res) => {
+  try {
+    const rows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (rows[0]) {
+      for (const [key, value] of rows[0].values) {
+        config[key] = value;
+      }
+    }
+    res.json({ success: true, data: config });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** PUT /api/settings/ai-config  保存 AI 配置 */
+app.put('/api/settings/ai-config', (req, res) => {
+  try {
+    const allowedKeys = ['engine', 'ollamaUrl', 'ollamaModel', 'cloudUrl', 'cloudModel', 'cloudApiKey'];
+    for (const [key, value] of Object.entries(req.body)) {
+      if (!allowedKeys.includes(key)) continue;
+      const exists = db.exec("SELECT 1 FROM ai_config WHERE key = ?", [key]);
+      if (exists[0] && exists[0].values.length > 0) {
+        runWrite("UPDATE ai_config SET value = ? WHERE key = ?", [String(value), key]);
+      } else {
+        runWrite("INSERT INTO ai_config (key, value) VALUES (?, ?)", [key, String(value)]);
+      }
+    }
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: String(e) });
+  }
+});
+
+/** POST /api/settings/ai-test  测试 AI 连接 */
+app.post('/api/settings/ai-test', async (req, res) => {
+  try {
+    // 合并请求中的配置和数据库中的配置（请求优先）
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const dbConfig = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        dbConfig[key] = value;
+      }
+    }
+    const config = { ...dbConfig, ...req.body };
+    const result = await testAIConnection(config);
+    res.json({ success: true, data: result });
+  } catch (e) {
+    res.json({ success: true, data: { ok: false, message: String(e) } });
+  }
+});
+
+/** POST /api/ai-parse  用 AI 解析简历文本 */
+app.post('/api/ai-parse', async (req, res) => {
+  try {
+    const { text, engine } = req.body;
+    if (!text || !text.trim()) {
+      return res.status(400).json({ success: false, error: '请提供简历文本' });
+    }
+
+    // 获取 AI 配置
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        config[key] = value;
+      }
+    }
+    // 请求中指定的引擎优先
+    if (engine) config.engine = engine;
+
+    if (!config.engine) {
+      return res.status(400).json({ success: false, error: '请先在系统设置中配置 AI 解析引擎' });
+    }
+
+    console.log(`[AI解析] 引擎=${config.engine}, 文本长度=${text.length}`);
+    const parsed = await parseResumeWithAI(text, config);
+    console.log(`[AI解析] 完成, 提取字段: ${Object.keys(parsed).filter(k => parsed[k] !== null && parsed[k] !== undefined).join(', ')}`);
+
+    res.json({ success: true, data: parsed });
+  } catch (e) {
+    console.error('[AI解析] 失败:', e.message);
+    res.status(500).json({ success: false, error: `AI 解析失败: ${e.message}` });
+  }
+});
+
+/** POST /api/ai-parse-file  上传文件用 AI 解析 */
+app.post('/api/ai-parse-file', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: '请上传文件' });
+    }
+
+    const { engine } = req.body;
+    const buffer = req.file.buffer;
+    const originalname = req.file.originalname;
+    const ext = originalname.split('.').pop().toLowerCase();
+
+    // 提取文本
+    let rawText = '';
+    let isImagePdf = false;
+    switch (ext) {
+      case 'pdf': {
+        const pdfData = await pdfParse(buffer);
+        rawText = pdfData.text || '';
+        // 检测是否为图片型PDF（扫描件）
+        if (!rawText.trim()) {
+          isImagePdf = true;
+          console.log(`[AI解析] 检测到图片型PDF: ${originalname}`);
+        }
+        break;
+      }
+      case 'docx': {
+        const result = await mammoth.extractRawText({ buffer });
+        rawText = result.value || '';
+        break;
+      }
+      case 'doc':
+        return res.status(400).json({ success: false, error: '暂不支持 .doc 格式，请转换为 .docx 后上传' });
+      case 'xls':
+      case 'xlsx':
+        rawText = parseExcel(buffer);
+        break;
+      case 'txt':
+      case 'md':
+        rawText = buffer.toString('utf-8');
+        break;
+      default:
+        return res.status(400).json({ success: false, error: `未知格式: .${ext}` });
+    }
+
+    // 获取 AI 配置
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        config[key] = value;
+      }
+    }
+    if (engine) config.engine = engine;
+
+    if (!config.engine) {
+      return res.status(400).json({ success: false, error: '请先在系统设置中配置 AI 解析引擎' });
+    }
+
+    // 图片型PDF走视觉解析
+    if (isImagePdf) {
+      console.log(`[AI视觉解析] 文件=${originalname}, 引擎=${config.engine}`);
+      try {
+        const parsed = await parseResumeWithVision(buffer, config);
+        console.log(`[AI视觉解析] 完成, 提取字段: ${Object.keys(parsed).filter(k => parsed[k] !== null && parsed[k] !== undefined).join(', ')}`);
+        // 视觉解析没有 rawContent，构造一个简短说明
+        const rawContent = `[图片型PDF简历 - ${originalname}，通过AI视觉模型解析]`;
+        return res.json({ success: true, data: { parsed, rawContent, originalname, parseMode: 'vision' } });
+      } catch (visionErr) {
+        console.error('[AI视觉解析] 失败:', visionErr.message);
+        return res.json({
+          success: false,
+          error: `该PDF为扫描件/图片型，无法提取文字。视觉解析失败：${visionErr.message}。建议：1) 配置云端API并使用支持视觉的模型（如 qwen2.5-vl-72b-instruct）；2) 将简历转为文字版PDF后重新上传；3) 手动输入简历信息`,
+          isImagePdf: true
+        });
+      }
+    }
+
+    if (!rawText.trim()) {
+      return res.json({ success: false, error: '文件内容为空或无法提取文本' });
+    }
+
+    console.log(`[AI解析] 文件=${originalname}, 引擎=${config.engine}, 文本长度=${rawText.length}`);
+    const parsed = await parseResumeWithAI(rawText, config);
+    console.log(`[AI解析] 完成, 提取字段: ${Object.keys(parsed).filter(k => parsed[k] !== null && parsed[k] !== undefined).join(', ')}`);
+
+    res.json({ success: true, data: { parsed, rawContent: rawText, originalname } });
+  } catch (e) {
+    console.error('[AI解析] 文件解析失败:', e.message);
+    res.status(500).json({ success: false, error: `AI 解析失败: ${e.message}` });
+  }
+});
+
+/** POST /api/ai-score  用 AI 对简历进行多维度综合评分 */
+app.post('/api/ai-score', async (req, res) => {
+  try {
+    const { resume, jd } = req.body;
+    if (!resume) {
+      return res.status(400).json({ success: false, error: '请提供简历数据' });
+    }
+
+    // 获取 AI 配置
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        config[key] = value;
+      }
+    }
+
+    if (!config.engine) {
+      return res.status(400).json({ success: false, error: '请先在系统设置中配置 AI 解析引擎' });
+    }
+
+    console.log(`[AI评分] 引擎=${config.engine}, 候选人=${resume.name || '未知'}, JD=${jd?.title || '无'}`);
+    const scoreResult = await scoreResumeWithAI(resume, jd || null, config);
+    console.log(`[AI评分] 完成, 综合得分=${scoreResult.overallScore}`);
+
+    res.json({ success: true, data: scoreResult });
+  } catch (e) {
+    console.error('[AI评分] 失败:', e.message);
+    res.status(500).json({ success: false, error: `AI 评分失败: ${e.message}` });
+  }
+});
+
+/** POST /api/ai-generate-jd  用 AI 生成 JD */
+app.post('/api/ai-generate-jd', async (req, res) => {
+  try {
+    const { jobTitle, department, level, location, salaryRange, additionalRequirements } = req.body;
+    if (!jobTitle || !jobTitle.trim()) {
+      return res.status(400).json({ success: false, error: '请提供岗位名称' });
+    }
+
+    // 获取 AI 配置
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        config[key] = value;
+      }
+    }
+
+    if (!config.engine) {
+      return res.status(400).json({ success: false, error: '请先在系统设置中配置 AI 解析引擎' });
+    }
+
+    console.log(`[AI-JD] 岗位=${jobTitle}, 引擎=${config.engine}`);
+    const jd = await generateJDWithAI({ jobTitle, department, level, location, salaryRange, additionalRequirements }, config);
+    console.log(`[AI-JD] 生成完成, 岗位=${jd.title || jobTitle}`);
+
+    res.json({ success: true, data: jd });
+  } catch (e) {
+    console.error('[AI-JD] 生成失败:', e.message);
+    res.status(500).json({ success: false, error: `AI JD 生成失败: ${e.message}` });
+  }
+});
+
+/** POST /api/ai-batch-generate-jd  批量 AI 生成 JD */
+app.post('/api/ai-batch-generate-jd', async (req, res) => {
+  try {
+    const { jobs } = req.body; // jobs: [{ jobTitle, department, level, location, salaryRange, additionalRequirements }]
+    if (!Array.isArray(jobs) || jobs.length === 0) {
+      return res.status(400).json({ success: false, error: '请提供岗位列表' });
+    }
+    if (jobs.length > 20) {
+      return res.status(400).json({ success: false, error: '单次批量生成不超过20个岗位' });
+    }
+
+    // 获取 AI 配置
+    const dbRows = db.exec("SELECT key, value FROM ai_config");
+    const config = {};
+    if (dbRows[0]) {
+      for (const [key, value] of dbRows[0].values) {
+        config[key] = value;
+      }
+    }
+
+    if (!config.engine) {
+      return res.status(400).json({ success: false, error: '请先在系统设置中配置 AI 解析引擎' });
+    }
+
+    console.log(`[AI-JD-BATCH] 批量生成 ${jobs.length} 个岗位, 引擎=${config.engine}`);
+    const results = [];
+    const errors = [];
+
+    for (let i = 0; i < jobs.length; i++) {
+      const job = jobs[i];
+      if (!job.jobTitle || !job.jobTitle.trim()) {
+        errors.push({ index: i, jobTitle: job.jobTitle || '', error: '岗位名称为空' });
+        continue;
+      }
+      try {
+        console.log(`[AI-JD-BATCH] (${i + 1}/${jobs.length}) 生成: ${job.jobTitle}`);
+        const jd = await generateJDWithAI(job, config);
+        results.push({ index: i, ...jd });
+        console.log(`[AI-JD-BATCH] (${i + 1}/${jobs.length}) 完成: ${jd.title || job.jobTitle}`);
+      } catch (e) {
+        console.error(`[AI-JD-BATCH] (${i + 1}/${jobs.length}) 失败: ${e.message}`);
+        errors.push({ index: i, jobTitle: job.jobTitle, error: e.message });
+      }
+    }
+
+    console.log(`[AI-JD-BATCH] 批量完成: 成功${results.length}, 失败${errors.length}`);
+    res.json({ success: true, data: { results, errors } });
+  } catch (e) {
+    console.error('[AI-JD-BATCH] 批量生成失败:', e.message);
+    res.status(500).json({ success: false, error: `批量 AI JD 生成失败: ${e.message}` });
+  }
+});
+
+// ============================================================
+// JD 管理 API
+// ============================================================
+
+/** GET /api/jds — 获取所有 JD */
+app.get('/api/jds', (req, res) => {
+  try {
+    const rows = db.exec('SELECT * FROM job_descriptions ORDER BY created_at DESC');
+    if (!rows[0]) return res.json({ success: true, data: [] });
+
+    const data = rows[0].values.map(row => {
+      const cols = rows[0].columns;
+      const obj = {};
+      cols.forEach((c, i) => obj[c] = row[i]);
+      // 反序列化 JSON 数组字段
+      for (const key of ['responsibilities', 'requirements', 'skills', 'benefits']) {
+        try { obj[key] = JSON.parse(obj[key] || '[]'); } catch { obj[key] = []; }
+      }
+      // 映射字段名
+      return {
+        id: obj.id,
+        title: obj.title,
+        department: obj.department || '',
+        level: obj.level || '',
+        location: obj.location || '',
+        salaryMin: obj.salary_min,
+        salaryMax: obj.salary_max,
+        description: obj.description || '',
+        responsibilities: obj.responsibilities,
+        requirements: obj.requirements,
+        skills: obj.skills,
+        benefits: obj.benefits,
+        source: obj.source || 'rule',
+        createdAt: obj.created_at,
+        updatedAt: obj.updated_at,
+      };
+    });
+    res.json({ success: true, data });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/** GET /api/jds/:id — 获取单个 JD */
+app.get('/api/jds/:id', (req, res) => {
+  try {
+    const rows = db.exec('SELECT * FROM job_descriptions WHERE id = ?', [req.params.id]);
+    if (!rows[0] || rows[0].values.length === 0) {
+      return res.status(404).json({ success: false, error: 'JD 不存在' });
+    }
+    const cols = rows[0].columns;
+    const row = rows[0].values[0];
+    const obj = {};
+    cols.forEach((c, i) => obj[c] = row[i]);
+    for (const key of ['responsibilities', 'requirements', 'skills', 'benefits']) {
+      try { obj[key] = JSON.parse(obj[key] || '[]'); } catch { obj[key] = []; }
+    }
+    res.json({
+      success: true, data: {
+        id: obj.id,
+        title: obj.title,
+        department: obj.department || '',
+        level: obj.level || '',
+        location: obj.location || '',
+        salaryMin: obj.salary_min,
+        salaryMax: obj.salary_max,
+        description: obj.description || '',
+        responsibilities: obj.responsibilities,
+        requirements: obj.requirements,
+        skills: obj.skills,
+        benefits: obj.benefits,
+        source: obj.source || 'rule',
+        createdAt: obj.created_at,
+        updatedAt: obj.updated_at,
+      }
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/** POST /api/jds — 创建 JD */
+app.post('/api/jds', (req, res) => {
+  try {
+    const { id, title, department, level, location, salaryMin, salaryMax, description, responsibilities, requirements, skills, benefits, source } = req.body;
+    if (!title || !title.trim()) {
+      return res.status(400).json({ success: false, error: '岗位名称不能为空' });
+    }
+    const jdId = id || `jd-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    const now = new Date().toISOString();
+
+    // 检查 id 是否已存在
+    const existing = db.exec('SELECT 1 FROM job_descriptions WHERE id = ?', [jdId]);
+    if (existing[0] && existing[0].values.length > 0) {
+      // 更新
+      runWrite(
+        `UPDATE job_descriptions SET title=?, department=?, level=?, location=?, salary_min=?, salary_max=?, description=?, responsibilities=?, requirements=?, skills=?, benefits=?, source=?, updated_at=? WHERE id=?`,
+        [
+          title, department || '', level || '', location || '',
+          salaryMin || null, salaryMax || null, description || '',
+          JSON.stringify(responsibilities || []),
+          JSON.stringify(requirements || []),
+          JSON.stringify(skills || []),
+          JSON.stringify(benefits || []),
+          source || 'rule', now, jdId
+        ]
+      );
+    } else {
+      // 插入
+      runWrite(
+        `INSERT INTO job_descriptions (id, title, department, level, location, salary_min, salary_max, description, responsibilities, requirements, skills, benefits, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          jdId, title, department || '', level || '', location || '',
+          salaryMin || null, salaryMax || null, description || '',
+          JSON.stringify(responsibilities || []),
+          JSON.stringify(requirements || []),
+          JSON.stringify(skills || []),
+          JSON.stringify(benefits || []),
+          source || 'rule', now, now
+        ]
+      );
+    }
+    res.json({ success: true, data: { id: jdId } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/** PUT /api/jds/:id — 更新 JD */
+app.put('/api/jds/:id', (req, res) => {
+  try {
+    const { title, department, level, location, salaryMin, salaryMax, description, responsibilities, requirements, skills, benefits } = req.body;
+    const now = new Date().toISOString();
+    runWrite(
+      `UPDATE job_descriptions SET title=?, department=?, level=?, location=?, salary_min=?, salary_max=?, description=?, responsibilities=?, requirements=?, skills=?, benefits=?, updated_at=? WHERE id=?`,
+      [
+        title, department || '', level || '', location || '',
+        salaryMin || null, salaryMax || null, description || '',
+        JSON.stringify(responsibilities || []),
+        JSON.stringify(requirements || []),
+        JSON.stringify(skills || []),
+        JSON.stringify(benefits || []),
+        now, req.params.id
+      ]
+    );
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/** DELETE /api/jds/:id — 删除 JD */
+app.delete('/api/jds/:id', (req, res) => {
+  try {
+    runWrite('DELETE FROM job_descriptions WHERE id = ?', [req.params.id]);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/** POST /api/jds/batch-delete — 批量删除 JD */
+app.post('/api/jds/batch-delete', (req, res) => {
+  try {
+    const { ids } = req.body;
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: '请提供要删除的 ID 列表' });
+    }
+    const placeholders = ids.map(() => '?').join(',');
+    const result = db.exec(`DELETE FROM job_descriptions WHERE id IN (${placeholders})`, ids);
+    persistDB();
+    res.json({ success: true, deletedCount: ids.length });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// ============================================================
+// SPA fallback（前端路由支持）
+// ============================================================
+
+app.get('*', (req, res) => {
+  const indexPath = path.join(DIST_PATH, 'index.html');
+  if (fs.existsSync(indexPath)) {
+    res.sendFile(indexPath);
+  } else {
+    res.status(404).json({ error: 'Not found' });
+  }
+});
+
+// ============================================================
+// 启动
+// ============================================================
+
+initDB().then(() => {
+  app.listen(PORT, () => {
+    console.log(`\n✅ HR Agent 数据库服务已启动`);
+    console.log(`   地址: http://localhost:${PORT}`);
+    console.log(`   数据库文件: ${DB_PATH}`);
+    console.log(`   API 文档: GET /api/health 检查状态\n`);
+  });
+}).catch(err => {
+  console.error('[启动失败]', err);
+  process.exit(1);
+});

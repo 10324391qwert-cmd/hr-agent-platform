@@ -9,3 +9,13 @@ yarn-debug.log*
 yarn-error.log*
 .DS_Store
 Thumbs.db
+debug.log
+hr-agent-platform-deploy/
+*.docx
+generate_*.cjs
+OPTIMIZATION_REPORT.md
+server/TEST_COVERAGE_REPORT.md
+server/TEST_NOTES.md
+server/add_pw_column.js
+server/check_resumes.js
+server/ai_config.json

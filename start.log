@@ -1,0 +1,16 @@
+[静态文件] 已挂载前端: C:\Users\Aurora\WorkBuddy\20260416190517\hr-agent-platform\dist
+[DB] 已加载已有数据库: C:\Users\Aurora\WorkBuddy\20260416190517\hr-agent-platform\server\hr_agent.db
+[DB] 数据表初始化完成
+
+✅ HR Agent 数据库服务已启动
+   地址: http://localhost:3001
+   数据库文件: C:\Users\Aurora\WorkBuddy\20260416190517\hr-agent-platform\server\hr_agent.db
+   API 文档: GET /api/health 检查状态
+
+[AI-JD] 岗位=医护人员, 引擎=cloud
+[AI-JD] 生成完成, 岗位=医护人员
+[AI-JD] 岗位=车载测试, 引擎=cloud
+[AI-JD] 生成完成, 岗位=车载测试
+[AI-JD] 岗位=软件开发工程师, 引擎=cloud
+[AI-JD] 生成完成, 岗位=软件开发工程师
+[BOSS-SYNC] Running: C:\Users\Aurora\.workbuddy\binaries\python\envs\boss-toolkit\Scripts\python.exe C:\Users\Aurora\WorkBuddy\20260416190517\hr-agent-platform\server\tools\sync_boss_resumes.py --verbose refresh-jobs

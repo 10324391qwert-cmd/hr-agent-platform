@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HR Agent Platform — 全量测试报告</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif; background: #f5f7fa; color: #2d3748; font-size: 14px; line-height: 1.6; }
+  .container { max-width: 1100px; margin: 0 auto; padding: 32px 24px; }
+
+  /* 头部 */
+  .header { background: linear-gradient(135deg, #1a56db 0%, #2563eb 100%); color: #fff; border-radius: 12px; padding: 32px 36px; margin-bottom: 28px; }
+  .header h1 { font-size: 22px; font-weight: 700; margin-bottom: 8px; }
+  .header .meta { display: flex; gap: 28px; flex-wrap: wrap; margin-top: 12px; }
+  .header .meta-item { font-size: 13px; opacity: 0.88; }
+  .header .meta-item span { opacity: 0.65; margin-right: 4px; }
+
+  /* 总览卡片 */
+  .overview { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 28px; }
+  .stat-card { background: #fff; border-radius: 10px; padding: 20px 24px; box-shadow: 0 1px 4px rgba(0,0,0,.07); text-align: center; }
+  .stat-card .num { font-size: 32px; font-weight: 700; }
+  .stat-card .label { font-size: 12px; color: #718096; margin-top: 4px; }
+  .stat-card.total .num { color: #2563eb; }
+  .stat-card.pass .num { color: #16a34a; }
+  .stat-card.fail .num { color: #dc2626; }
+  .stat-card.rate .num { color: #d97706; }
+
+  /* 段落标题 */
+  .section { background: #fff; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.07); margin-bottom: 24px; overflow: hidden; }
+  .section-header { background: #f8fafc; border-bottom: 1px solid #e2e8f0; padding: 14px 20px; font-size: 15px; font-weight: 600; color: #1a202c; display: flex; align-items: center; gap: 8px; }
+  .section-header .badge { font-size: 11px; font-weight: 500; background: #dbeafe; color: #1d4ed8; border-radius: 20px; padding: 2px 10px; }
+  .section-header .badge.all-pass { background: #dcfce7; color: #15803d; }
+
+  /* 表格 */
+  table { width: 100%; border-collapse: collapse; }
+  th { background: #f1f5f9; text-align: left; padding: 10px 14px; font-size: 12px; color: #64748b; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  td { padding: 10px 14px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: #fafbff; }
+
+  .id-cell { font-family: 'Courier New', monospace; font-size: 12px; color: #64748b; white-space: nowrap; }
+  .api-cell { font-family: 'Courier New', monospace; font-size: 12px; color: #1e40af; }
+  .result-cell { font-size: 12px; color: #475569; }
+  .detail-cell { font-size: 12px; color: #64748b; font-family: 'Courier New', monospace; }
+
+  .badge-pass { display: inline-flex; align-items: center; gap: 4px; background: #dcfce7; color: #15803d; border-radius: 20px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+  .badge-fail { display: inline-flex; align-items: center; gap: 4px; background: #fee2e2; color: #dc2626; border-radius: 20px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+
+  /* Bug 表格 */
+  .bug-severity { display: inline-block; font-size: 11px; font-weight: 600; border-radius: 4px; padding: 1px 8px; }
+  .bug-p1 { background: #fee2e2; color: #dc2626; }
+  .bug-p2 { background: #fef3c7; color: #d97706; }
+  .bug-fixed { background: #dcfce7; color: #15803d; }
+
+  /* 说明 */
+  .note { background: #fffbeb; border-left: 3px solid #f59e0b; border-radius: 0 6px 6px 0; padding: 10px 14px; margin: 12px 20px; font-size: 13px; color: #92400e; }
+
+  .footer { text-align: center; color: #94a3b8; font-size: 12px; margin-top: 32px; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <!-- 头部 -->
+  <div class="header">
+    <h1>HR Agent Platform — 全量测试报告</h1>
+    <div class="meta">
+      <div class="meta-item"><span>测试时间：</span>2026-06-11</div>
+      <div class="meta-item"><span>测试人员：</span>admin</div>
+      <div class="meta-item"><span>测试环境：</span>Windows 本机 Node.js v22</div>
+      <div class="meta-item"><span>后端地址：</span>http://127.0.0.1:3001</div>
+      <div class="meta-item"><span>测试方式：</span>自动化 API 测试脚本 + 前端构建验证</div>
+    </div>
+  </div>
+
+  <!-- 总览 -->
+  <div class="overview">
+    <div class="stat-card total"><div class="num">23</div><div class="label">总测试项</div></div>
+    <div class="stat-card pass"><div class="num">23</div><div class="label">通过</div></div>
+    <div class="stat-card fail"><div class="num">0</div><div class="label">失败</div></div>
+    <div class="stat-card rate"><div class="num">100%</div><div class="label">通过率</div></div>
+  </div>
+
+  <!-- 1. 基础接口 -->
+  <div class="section">
+    <div class="section-header">
+      1. 基础接口
+      <span class="badge all-pass">2/2 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-01</td>
+        <td class="api-cell">GET /api/health</td>
+        <td>健康检查，验证服务存活与 DB 路径</td>
+        <td class="result-cell">status=200, ok=true</td>
+        <td class="detail-cell">200 OK, dbPath 存在</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-02</td>
+        <td class="api-cell">POST /api/auth/login</td>
+        <td>管理员账号密码登录，获取 JWT Token</td>
+        <td class="result-cell">status=200, 返回 token</td>
+        <td class="detail-cell">token 获取成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 2. 仪表盘 & 统计 -->
+  <div class="section">
+    <div class="section-header">
+      2. 仪表盘 &amp; 统计
+      <span class="badge all-pass">3/3 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-03</td>
+        <td class="api-cell">GET /api/dashboard</td>
+        <td>获取仪表盘聚合统计数据</td>
+        <td class="result-cell">success=true, total 为数字</td>
+        <td class="detail-cell">total=5, newToday=0</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-04</td>
+        <td class="api-cell">GET /api/stats</td>
+        <td>获取简历统计摘要</td>
+        <td class="result-cell">success=true, 返回统计对象</td>
+        <td class="detail-cell">返回统计对象</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-05</td>
+        <td class="api-cell">GET /api/batches</td>
+        <td>获取导入批次列表</td>
+        <td class="result-cell">success=true, 返回数组</td>
+        <td class="detail-cell">返回批次数组</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 3. 简历 CRUD -->
+  <div class="section">
+    <div class="section-header">
+      3. 简历 CRUD
+      <span class="badge all-pass">6/6 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-06</td>
+        <td class="api-cell">POST /api/resumes</td>
+        <td>新增单条简历（含技能、教育、工作经历）</td>
+        <td class="result-cell">success=true, 返回 libraryId</td>
+        <td class="detail-cell">入库成功，libraryId 正常</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-07</td>
+        <td class="api-cell">GET /api/resumes</td>
+        <td>查询简历列表</td>
+        <td class="result-cell">success=true, 返回数组</td>
+        <td class="detail-cell">返回简历列表</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-08</td>
+        <td class="api-cell">GET /api/resumes?q=测试</td>
+        <td>按关键字过滤简历</td>
+        <td class="result-cell">返回匹配数据</td>
+        <td class="detail-cell">过滤成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-09</td>
+        <td class="api-cell">GET /api/resumes/:libraryId</td>
+        <td>按 libraryId 获取单条简历详情</td>
+        <td class="result-cell">success=true, 返回简历对象</td>
+        <td class="detail-cell">返回完整简历数据</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-10</td>
+        <td class="api-cell">PATCH /api/resumes/:libraryId/status</td>
+        <td>更新简历状态为 reviewed</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">状态更新成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-11</td>
+        <td class="api-cell">DELETE /api/resumes/:libraryId</td>
+        <td>删除指定简历</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">删除成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 4. 批量操作 -->
+  <div class="section">
+    <div class="section-header">
+      4. 批量操作
+      <span class="badge all-pass">2/2 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-12</td>
+        <td class="api-cell">POST /api/resumes/batch</td>
+        <td>批量新增 2 条简历</td>
+        <td class="result-cell">success=true, 2条入库</td>
+        <td class="detail-cell">2 条成功入库</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-13</td>
+        <td class="api-cell">POST /api/resumes/batch-delete</td>
+        <td>批量删除（按 libraryId 数组）</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">批量删除成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 5. JD 管理 -->
+  <div class="section">
+    <div class="section-header">
+      5. JD 管理
+      <span class="badge all-pass">4/4 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-14</td>
+        <td class="api-cell">GET /api/jds</td>
+        <td>获取 JD 列表</td>
+        <td class="result-cell">success=true, 返回数组</td>
+        <td class="detail-cell">返回 JD 列表</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-15</td>
+        <td class="api-cell">POST /api/jds</td>
+        <td>新增一条 JD</td>
+        <td class="result-cell">success=true, 返回 id</td>
+        <td class="detail-cell">新增成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-16</td>
+        <td class="api-cell">PUT /api/jds/:id</td>
+        <td>更新 JD 内容</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">更新成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-17</td>
+        <td class="api-cell">DELETE /api/jds/:id</td>
+        <td>删除测试 JD</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">删除成功</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 6. 用户与角色 -->
+  <div class="section">
+    <div class="section-header">
+      6. 用户与角色
+      <span class="badge all-pass">2/2 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-18</td>
+        <td class="api-cell">GET /api/roles</td>
+        <td>获取角色列表（含默认角色）</td>
+        <td class="result-cell">success=true, 包含 admin/hr/viewer</td>
+        <td class="detail-cell">返回 admin/hr_manager/hr/viewer 角色</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-19</td>
+        <td class="api-cell">GET /api/users</td>
+        <td>获取用户列表（含 admin 用户）</td>
+        <td class="result-cell">success=true</td>
+        <td class="detail-cell">返回用户列表</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 7. AI 配置 -->
+  <div class="section">
+    <div class="section-header">
+      7. AI 配置
+      <span class="badge all-pass">1/1 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-20</td>
+        <td class="api-cell">GET /api/settings/ai-config</td>
+        <td>获取 AI 配置（引擎/模型/API Key）</td>
+        <td class="result-cell">success=true, 返回配置对象</td>
+        <td class="detail-cell">返回 AI 配置对象</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 8. BOSS 直聘同步 -->
+  <div class="section">
+    <div class="section-header">
+      8. BOSS 直聘同步
+      <span class="badge all-pass">1/1 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>接口</th><th>测试描述</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-21</td>
+        <td class="api-cell">GET /api/resumes/sync-boss/status</td>
+        <td>获取 BOSS 同步状态与统计</td>
+        <td class="result-cell">status=200, 返回状态对象</td>
+        <td class="detail-cell">返回同步状态数据</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 9. 前端构建 & 静态服务 -->
+  <div class="section">
+    <div class="section-header">
+      9. 前端构建 &amp; 静态服务
+      <span class="badge all-pass">2/2 通过</span>
+    </div>
+    <table>
+      <tr><th>编号</th><th>测试描述</th><th>工具</th><th>预期结果</th><th>实际结果</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">T-22</td>
+        <td>Vite 生产构建（TypeScript 编译 + 打包）</td>
+        <td class="api-cell">vite build</td>
+        <td class="result-cell">0 错误，生成 dist/ 产物</td>
+        <td class="detail-cell">耗时 8.94s，无 TS 错误</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">T-23</td>
+        <td>GET / 前端首页静态文件访问</td>
+        <td class="api-cell">http://127.0.0.1:3001/</td>
+        <td class="result-cell">status=200, 返回有效 HTML</td>
+        <td class="detail-cell">200 OK, Content-Type: text/html, 包含 DOCTYPE</td>
+        <td><span class="badge-pass">✓ 通过</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- Bug 列表 -->
+  <div class="section">
+    <div class="section-header">测试过程中发现并修复的 Bug</div>
+    <table>
+      <tr><th>编号</th><th>严重度</th><th>Bug 描述</th><th>根因</th><th>修复方案</th><th>修复文件</th><th>状态</th></tr>
+      <tr>
+        <td class="id-cell">BUG-01</td>
+        <td><span class="bug-severity bug-p1">高</span></td>
+        <td>POST /api/resumes 新增简历时 sql.js 报错，无法入库</td>
+        <td>insertResume() 绑定参数时 id/libraryId 等字段为 undefined，sql.js 不接受 undefined 值</td>
+        <td>新增 Null() 辅助函数统一将 undefined 转为 null；NOT NULL 字段用默认值兜底</td>
+        <td class="api-cell">server/services/resumeService.js</td>
+        <td><span class="bug-fixed">已修复</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">BUG-02</td>
+        <td><span class="bug-severity bug-p1">高</span></td>
+        <td>新增简历后 id 字段为 null，违反 NOT NULL 约束</td>
+        <td>路由层虽生成 id，但 insertResume() 内部 Null() 逻辑将其覆盖为 null</td>
+        <td>修改 Null() 逻辑：对 id/library_id 确保传入有效值，不允许为空</td>
+        <td class="api-cell">server/routes/resumes.js</td>
+        <td><span class="bug-fixed">已修复</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">BUG-03</td>
+        <td><span class="bug-severity bug-p2">中</span></td>
+        <td>POST /api/resumes/batch 批量新增时报参数绑定错误</td>
+        <td>import_batches 表 INSERT 时部分参数为 undefined</td>
+        <td>对 INSERT 所有绑定参数统一使用 Null() 转换</td>
+        <td class="api-cell">server/routes/resumes.js</td>
+        <td><span class="bug-fixed">已修复</span></td>
+      </tr>
+      <tr>
+        <td class="id-cell">BUG-04</td>
+        <td><span class="bug-severity bug-p2">中</span></td>
+        <td>仪表盘页面数据始终显示为全 0</td>
+        <td>Dashboard.tsx 用原生 fetch 请求 /api/dashboard，未携带 JWT Authorization header，后端返回 401 被 catch 静默忽略</td>
+        <td>改用统一的 api.get('/dashboard') 方法，自动携带 token</td>
+        <td class="api-cell">src/sections/Dashboard.tsx</td>
+        <td><span class="bug-fixed">已修复</span></td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- 备注 -->
+  <div class="section">
+    <div class="section-header">备注</div>
+    <div class="note" style="margin:16px 20px 6px;">
+      BOSS 直聘同步功能（同步岗位/简历）依赖 boss-agent-cli 工具，测试环境未安装，仅验证状态接口可达性。
+    </div>
+    <div class="note">
+      AI 解析接口（/api/ai-parse、/api/ai-parse-file、/api/ai-score）依赖外部 API Key（当前为阿里百炼，免费额度已耗尽），未纳入自动化测试范围。
+    </div>
+    <div class="note" style="margin-bottom:20px;">
+      图片型 PDF 视觉解析依赖 Python + PyMuPDF，测试环境已安装，功能可用。
+    </div>
+  </div>
+
+  <div class="footer">HR Agent Platform · 全量测试报告 · 2026-06-11 · admin</div>
+</div>
+</body>
+</html>

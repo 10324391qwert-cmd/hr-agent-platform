@@ -1,0 +1,39 @@
+HR Agent Platform - 安装与运行说明
+====================================
+
+【环境要求】
+- Node.js v18 或以上（https://nodejs.org/）
+- Windows 10/11
+
+【首次运行步骤】
+
+1. 解压项目到任意目录（路径不要含中文或空格）
+
+2. 安装依赖（仅首次需要）
+   打开命令提示符，进入项目根目录，依次执行：
+
+   cd 项目目录
+   npm install
+   cd server
+   npm install
+   cd ..
+
+3. 双击 start.bat 启动
+
+4. 浏览器访问 http://localhost:3001
+
+【注意事项】
+
+- 数据库文件在 server\hr_agent.db，备份时保留此文件即可
+- 如果 3001 端口被占用，start.bat 会自动处理
+- 如果前端页面未构建（dist 目录不存在），start.bat 会自动构建
+
+【BOSS 直聘同步功能（可选）】
+如需使用 BOSS 直聘同步，需额外安装：
+  pip install boss-hr-agent-toolkit
+或参考 README 中的 boss-toolkit 安装步骤
+
+【AI 解析功能】
+需在"系统设置 → AI 解析"中配置 API Key（阿里百炼/DeepSeek 等）
+
+====================================
